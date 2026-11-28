@@ -463,12 +463,14 @@ module Async2BuilderSources =
     let inline ofCancellableAwaitable cancellableAwaitable =
         Source(fun ct -> cancellableAwaitable ct |> Awaitable.getAwaiter |> Awaiter.await)
 
-    /// Starts `right` as a task that runs until it first suspends, runs `left`, and then waits for `right`.
+    /// Starts `left` as a task that runs until it first suspends, runs `right`, and then waits for `left`. Thus the
+    /// operands of `and!` start from left to right. F# nests three or more operands from the right, so they also
+    /// start in their source order.
     let inline merge ([<InlineIfLambda>] left: Source<'A>) ([<InlineIfLambda>] right: Source<'B>) =
         Source(fun ct ->
-            let rightTask = __runtimeAsyncReturn (right.Invoke ct)
-            let leftResult = left.Invoke ct
-            struct (leftResult, AsyncHelpers.Await rightTask))
+            let leftTask = __runtimeAsyncReturn (left.Invoke ct)
+            let rightResult = right.Invoke ct
+            struct (AsyncHelpers.Await leftTask, rightResult))
 
 [<Struct; NoEquality; NoComparison; CompiledName("FSharpAsync2`1")>]
 type Async2<'T> (invocation: Async2Invocation<'T>) =

@@ -1012,6 +1012,40 @@ module AsyncCompatibilityTests =
         Assert.Equal(6, Async2.RunSynchronously computation)
 
     [<Fact>]
+    let ``and! starts its operands from left to right`` () =
+        let starts = ResizeArray<string>()
+        let operand name value = async2 {
+            starts.Add name
+            do! Task.Yield()
+            return value
+        }
+        let computation = async2 {
+            let! a = operand "a" 1
+            and! b = operand "b" 2
+            and! c = operand "c" 3
+            return a + b + c
+        }
+        Assert.Equal(6, Async2.RunSynchronously computation)
+        Assert.Equal<string list>([ "a"; "b"; "c" ], List.ofSeq starts)
+
+    [<Fact>]
+    let ``and! starts both operands before it waits for either`` () =
+        let gate = TaskCompletionSource()
+        let computation = async2 {
+            let! a = async2 {
+                // The deadline makes a sequential `and!` fail instead of hang.
+                do! gate.Task.WaitAsync(TimeSpan.FromSeconds 10.0)
+                return 1
+            }
+            and! b = async2 {
+                gate.SetResult()
+                return 2
+            }
+            return a + b
+        }
+        Assert.Equal(3, Async2.RunSynchronously computation)
+
+    [<Fact>]
     let ``and! in a loop binds on each iteration`` () =
         let computation = async2 {
             let mutable total = 0
