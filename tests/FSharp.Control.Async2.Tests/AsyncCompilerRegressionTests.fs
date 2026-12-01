@@ -446,6 +446,34 @@ module AsyncCompatibilityTests =
         Assert.Equal(Some 42, Async2.RunSynchronously(Async2.Choice [ sibling; winner ]))
         Assert.True(canceled.Wait(1000), "Choice did not cancel the losing computation")
 
+    [<Fact>]
+    let ``Choice raises the failure of a child that fails before any child returns Some`` () =
+        let failure = InvalidOperationException "child failed"
+        let failing = async2 {
+            do! Task.Yield()
+            return raise failure
+        }
+        let slow = async2 {
+            do! Async2.Sleep 10_000
+            return Some 1
+        }
+
+        let actual =
+            Assert.Throws<InvalidOperationException>(fun () ->
+                Async2.RunSynchronously(Async2.Choice [ slow; failing ]) |> ignore)
+        Assert.Same(failure, actual)
+
+    [<Fact>]
+    let ``Choice ignores a child that fails after another child returns Some`` () =
+        let lateFailure = async2 {
+            let! ct = CurrentCancellationToken
+            do! Task.Delay(Timeout.Infinite, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing)
+            return raise (InvalidOperationException "late failure")
+        }
+        let winner = async2 { return Some 42 }
+
+        Assert.Equal(Some 42, Async2.RunSynchronously(Async2.Choice [ lateFailure; winner ]))
+
     let rec private tailCountDown (n: int) : Async2<int> = async2 {
         if n = 0 then return 0 else return! tailCountDown (n - 1)
     }

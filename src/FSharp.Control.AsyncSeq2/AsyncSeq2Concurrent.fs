@@ -9,6 +9,21 @@ open Microsoft.FSharp.Control.AsyncSeq2Implementation
 
 [<AutoOpen>]
 module AsyncSeq2ConcurrentOperations =
+    /// Counts the running jobs of `mapParallel`. The producer holds one count while it starts jobs. Thus
+    /// `AllFinished` completes only after the producer stops and every job finishes.
+    [<Sealed>]
+    type private RunningJobs() =
+        let allFinished = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        let mutable count = 1
+
+        member _.Start() = Interlocked.Increment(&count) |> ignore
+
+        member _.Finish() =
+            if Interlocked.Decrement(&count) = 0 then
+                allFinished.SetResult()
+
+        member _.AllFinished = allFinished.Task
+
     let private mapParallel unordered parallelism (mapping: 'T -> Async2<'U>) (source: AsyncSeq2<'T>) : AsyncSeq2<'U> =
         AsyncSeq2Internal.checkNonNull (nameof source) source
         if parallelism < 1 then invalidArg (nameof parallelism) "Parallelism must be positive."
@@ -21,7 +36,7 @@ module AsyncSeq2ConcurrentOperations =
             let unorderedResults = Channel.CreateUnbounded<'U>()
 
             let producer = runtimeTask {
-                let jobs = ResizeArray<Task>()
+                let jobs = RunningJobs()
                 try
                     use enumerator = source.GetAsyncEnumerator(token)
                     let mutable running = true
@@ -30,6 +45,7 @@ module AsyncSeq2ConcurrentOperations =
                         if next then
                             do! throttle.WaitAsync(token)
                             let current = enumerator.Current
+                            jobs.Start()
                             let work = runtimeTask {
                                 try
                                     try
@@ -37,30 +53,29 @@ module AsyncSeq2ConcurrentOperations =
                                         if unordered then
                                             do! unorderedResults.Writer.WriteAsync(result, token)
                                         return result
-                                    with error ->
-                                        if unordered && not token.IsCancellationRequested then
+                                    with error when unordered ->
+                                        // Nothing reads the task of an unordered job, so the failure goes to the channel.
+                                        if not token.IsCancellationRequested then
                                             unorderedResults.Writer.TryComplete(error) |> ignore
-                                        return raise error
+                                        return Unchecked.defaultof<'U>
                                 finally
                                     throttle.Release() |> ignore
+                                    jobs.Finish()
                             }
-                            jobs.Add(work :> Task)
                             if not unordered then
                                 do! ordered.Writer.WriteAsync(work, token)
                         else
                             running <- false
-                    try
-                        do! Task.WhenAll(jobs)
-                    with
-                    | :? OperationCanceledException when token.IsCancellationRequested -> ()
-                    | error ->
-                        ordered.Writer.TryComplete(error) |> ignore
-                        unorderedResults.Writer.TryComplete(error) |> ignore
                 with
                 | :? OperationCanceledException when token.IsCancellationRequested -> ()
                 | error ->
                     ordered.Writer.TryComplete(error) |> ignore
                     unorderedResults.Writer.TryComplete(error) |> ignore
+
+                // Also when the consumer stops early or the source fails: no job runs after the sequence ends, and
+                // unordered results are complete before the channel closes.
+                jobs.Finish()
+                do! jobs.AllFinished
                 ordered.Writer.TryComplete() |> ignore
                 unorderedResults.Writer.TryComplete() |> ignore
             }

@@ -314,3 +314,63 @@ module AsyncInteropTests =
             }
             |> Async2.RunSynchronously
         Assert.Equal((TaskCreationOptions.RunContinuationsAsynchronously, 2), task)
+
+    [<Fact>]
+    let ``AsBeginEnd keeps the state and calls back with the IAsyncResult it returns`` () =
+        let beginAction, endAction, _ = Async2.AsBeginEnd(fun (value: int) -> async2 { return value * 2 })
+        let called = TaskCompletionSource<IAsyncResult>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let state = obj ()
+        let iar = beginAction (21, AsyncCallback(fun iar -> called.SetResult iar), state)
+
+        Assert.Same(state, iar.AsyncState)
+        wait called.Task
+        Assert.Same(iar, called.Task.Result)
+        Assert.True(iar.IsCompleted)
+        Assert.False(iar.CompletedSynchronously)
+        Assert.Equal(42, endAction iar)
+
+    [<Fact>]
+    let ``AsBeginEnd cancel action cancels the running operation`` () =
+        let beginAction, endAction, cancelAction = Async2.AsBeginEnd(fun () -> Async2.Sleep Timeout.Infinite)
+        let iar = beginAction ((), null, null)
+
+        cancelAction iar
+        Assert.ThrowsAny<OperationCanceledException>(fun () -> endAction iar) |> ignore
+        // A cancel after the operation completes has no effect.
+        cancelAction iar
+
+    /// A stream over `data` that returns at most two bytes for each read.
+    type private TrickleStream(data: byte array) =
+        inherit IO.MemoryStream(data)
+
+        override _.ReadAsync(buffer: Memory<byte>, ct: CancellationToken) =
+            base.ReadAsync(buffer.Slice(0, min buffer.Length 2), ct)
+
+        override _.ReadAsync(buffer: byte array, offset: int, count: int, ct: CancellationToken) =
+            base.ReadAsync(buffer, offset, min count 2, ct)
+
+    /// A stream whose reads fail with `failure`.
+    type private FailingStream(failure: exn) =
+        inherit IO.MemoryStream()
+
+        override _.ReadAsync(_: Memory<byte>, _: CancellationToken) = ValueTask<int>(Task.FromException<int> failure)
+
+        override _.ReadAsync(_: byte array, _: int, _: int, _: CancellationToken) = Task.FromException<int> failure
+
+    [<Fact>]
+    let ``Stream.AsyncRead of a count reads until it has that many bytes`` () =
+        use stream = new TrickleStream([| 1uy .. 5uy |])
+        Assert.Equal<byte array>([| 1uy .. 5uy |], stream.AsyncRead 5 |> Async2.RunSynchronously)
+
+    [<Fact>]
+    let ``Stream.AsyncRead of a count fails when the stream ends first`` () =
+        use stream = new TrickleStream([| 1uy; 2uy; 3uy |])
+        Assert.Throws<IO.EndOfStreamException>(fun () -> stream.AsyncRead 5 |> Async2.RunSynchronously |> ignore)
+        |> ignore
+
+    [<Fact>]
+    let ``Stream.AsyncRead of a count propagates a failure of the stream`` () =
+        let failure = IO.IOException "read failed"
+        use stream = new FailingStream(failure)
+        let actual = Assert.Throws<IO.IOException>(fun () -> stream.AsyncRead 3 |> Async2.RunSynchronously |> ignore)
+        Assert.Same(failure, actual)

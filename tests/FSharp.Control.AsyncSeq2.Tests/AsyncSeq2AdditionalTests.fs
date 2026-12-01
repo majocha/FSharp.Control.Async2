@@ -318,6 +318,49 @@ let ``unordered parallel map emits completed values first`` () = task {
     Assert.Equal(1, enumerator.Current)
 }
 
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``parallel map waits for running mappings when the consumer stops early`` (unordered: bool) =
+    let mutable running = 0
+    let mapping value = async2 {
+        Interlocked.Increment(&running) |> ignore
+        try
+            // The delay ignores the token, so only the wait for the job ends it before the sequence.
+            do! Task.Delay(50 * value)
+            return value
+        finally
+            Interlocked.Decrement(&running) |> ignore
+    }
+    let map =
+        if unordered then AsyncSeq2.mapAsyncUnorderedParallelThrottled 4 mapping
+        else AsyncSeq2.mapAsyncParallelThrottled 4 mapping
+    Assert.Equal<int>([| 1 |], AsyncSeq2.ofSeq [ 1 .. 8 ] |> map |> AsyncSeq2.take 1 |> drain)
+    Assert.Equal(0, Volatile.Read(&running))
+
+[<Fact>]
+let ``parallel map waits for running mappings when the source fails`` () =
+    let mutable running = 0
+    let failure = InvalidOperationException "source failed"
+    let source = asyncSeq2 {
+        yield 1
+        yield 2
+        raise failure
+    }
+    let mapping value = async2 {
+        Interlocked.Increment(&running) |> ignore
+        try
+            do! Task.Delay 200
+            return value
+        finally
+            Interlocked.Decrement(&running) |> ignore
+    }
+    let actual =
+        Assert.Throws<InvalidOperationException>(fun () ->
+            AsyncSeq2.mapAsyncUnorderedParallel mapping source |> drain |> ignore)
+    Assert.Same(failure, actual)
+    Assert.Equal(0, Volatile.Read(&running))
+
 [<Fact>]
 let ``takeUntil cancels a pending source move when the signal arrives`` () = task {
     use cts = new CancellationTokenSource(TimeSpan.FromSeconds 3.)

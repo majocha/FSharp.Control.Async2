@@ -120,6 +120,21 @@ module internal Async2RuntimeHelpers =
             with error ->
                 completion.TrySetException error |> ignore
 
+    /// The IAsyncResult of an operation that `Async2.AsBeginEnd` begins. The operation starts on the thread pool,
+    /// so it never completes synchronously.
+    [<Sealed>]
+    type BeginEndResult<'T>(task: Task<'T>, cancellation: CancellationTokenSource, state: objnull) =
+        member _.Task = task
+
+        /// The source is not disposed, so a cancel after the operation completes has no effect.
+        member _.Cancel() = cancellation.Cancel()
+
+        interface IAsyncResult with
+            member _.AsyncState = state
+            member _.AsyncWaitHandle = (task :> IAsyncResult).AsyncWaitHandle
+            member _.CompletedSynchronously = false
+            member _.IsCompleted = task.IsCompleted
+
     /// Exceptions from a cooperative cancellation routine are ignored, as in FSharp.Core.
     let runCancelAction cancelAction =
         match cancelAction with
@@ -362,25 +377,38 @@ type Async2 =
         async2 {
             let! ct = CurrentCancellationToken
             use cts = CancellationTokenSource.CreateLinkedTokenSource ct
-            let mutable result = None
-            let mutable found = false
+            let innerToken = cts.Token
+
+            // The first child that returns Some or fails sets the outcome and cancels the other children. As in
+            // FSharp.Core, a child that fails after the cancellation does not change the outcome.
+            let mutable outcome: Choice<'T, ExceptionDispatchInfo> option = None
+
+            let settle value =
+                if Interlocked.CompareExchange(&outcome, Some value, None).IsNone then
+                    cts.Cancel()
 
             let worker computation =
                 async2 {
-                    if not found then
-                        try
-                            match! computation with
-                            | Some value ->
-                                result <- Some value
-                                found <- true
-                                cts.Cancel()
-                            | None -> ()
-                        with _ -> ()
+                    try
+                        match! computation with
+                        | Some value -> settle (Choice1Of2 value)
+                        | None -> ()
+                    with
+                    | error when not innerToken.IsCancellationRequested ->
+                        settle (Choice2Of2(ExceptionDispatchInfo.Capture error))
+                    | _ -> ()
                 }
-                |> startOnThreadPool cts.Token
+                |> startOnThreadPool innerToken
 
             do! startAndJoin (fun () -> computations |> Array.map worker)
-            return result
+
+            return
+                match outcome with
+                | Some (Choice1Of2 value) -> Some value
+                | Some (Choice2Of2 failure) ->
+                    failure.Throw()
+                    None
+                | None -> None
         }
 
     static member SwitchToNewThread() : Async2<unit> =
@@ -584,16 +612,21 @@ type Async2 =
     static member AsBeginEnd<'Arg, 'T>
         (computation: 'Arg -> Async2<'T>)
         : ('Arg * AsyncCallback * objnull -> IAsyncResult) * (IAsyncResult -> 'T) * (IAsyncResult -> unit) =
-        let beginAction (arg: 'Arg, callback: AsyncCallback, _state: objnull) =
-            let task = Async2.StartAsTask(computation arg)
-            task |> onCompleted (fun _ -> callback.Invoke task)
-            task :> IAsyncResult
+        let beginAction (arg: 'Arg, callback: AsyncCallback, state: objnull) =
+            let cancellation = new CancellationTokenSource()
+            let task = Async2.StartAsTask(computation arg, cancellationToken = cancellation.Token)
+            let result = BeginEndResult<'T>(task, cancellation, state)
+
+            if not (isNull callback) then
+                task |> onCompleted (fun _ -> callback.Invoke result)
+
+            result :> IAsyncResult
 
         let endAction (result: IAsyncResult) =
-            (result :?> Task<'T>).GetAwaiter().GetResult()
+            (result :?> BeginEndResult<'T>).Task.GetAwaiter().GetResult()
 
         let cancelAction (result: IAsyncResult) =
-            (result :?> Task<'T>).Dispose()
+            (result :?> BeginEndResult<'T>).Cancel()
 
         beginAction, endAction, cancelAction
 
@@ -665,13 +698,14 @@ module CommonExtensions =
             let count = defaultArg count (buffer.Length - offset)
             Async2.StartTaskImmediate(fun ct -> stream.ReadAsync(buffer, offset, count, ct))
 
+        /// Like FSharp.Core, reads until it has `count` bytes and raises `EndOfStreamException` if the stream ends first.
         member stream.AsyncRead(count: int) =
-            let taskFactory (ct: CancellationToken) : Task<byte array> =
+            async2 {
+                let! ct = CurrentCancellationToken
                 let buffer = Array.zeroCreate<byte> count
-                stream.ReadAsync(buffer, 0, count, ct)
-                    .ContinueWith(Func<Task<int>, byte array>(fun _ -> buffer))
-
-            Async2.StartTaskImmediate(taskFactory)
+                do! stream.ReadExactlyAsync(buffer, 0, count, ct)
+                return buffer
+            }
 
         member stream.AsyncWrite(buffer: byte array, ?offset: int, ?count: int) =
             let offset = defaultArg offset 0
