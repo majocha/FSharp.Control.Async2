@@ -32,6 +32,11 @@ Experimental: it needs a preview F# compiler with runtime-async support (see
 - A failure that propagates through many frames keeps the stack trace of its
   throw instead of growing at each frame.
 - `Async2.SwitchToContext` is not implemented.
+- The `Async2` forms of the `Stream`, `WebRequest` and `WebClient`
+  extensions, such as `AsyncRead` and `AsyncDownloadString`, are in the
+  `Async2Extensions` module. Open it to use them. They have the same names
+  as the FSharp.Core extensions, so the module does not open automatically,
+  and `async` code keeps the FSharp.Core forms.
 - Extra operations: `Async2.RunSynchronouslyImmediate`, `Async2.Await` and
   `Async2.StartTaskImmediate` for tasks and awaitables, and the module
   functions `Async2.map`, `bind`, `catch`, `catchWith`, `parallelLimit` and

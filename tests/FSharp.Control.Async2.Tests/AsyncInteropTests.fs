@@ -358,19 +358,29 @@ module AsyncInteropTests =
         override _.ReadAsync(_: byte array, _: int, _: int, _: CancellationToken) = Task.FromException<int> failure
 
     [<Fact>]
-    let ``Stream.AsyncRead of a count reads until it has that many bytes`` () =
-        use stream = new TrickleStream([| 1uy .. 5uy |])
-        Assert.Equal<byte array>([| 1uy .. 5uy |], stream.AsyncRead 5 |> Async2.RunSynchronously)
+    let ``Stream.AsyncRead is the FSharp.Core extension where Async2Extensions is not open`` () =
+        // The type annotation makes this a compile-time check: an Async2 form here does not compile.
+        use stream = new IO.MemoryStream([| 1uy .. 5uy |])
+        let read: Async<byte array> = stream.AsyncRead 5
+        Assert.Equal<byte array>([| 1uy .. 5uy |], Async.RunSynchronously read)
 
-    [<Fact>]
-    let ``Stream.AsyncRead of a count fails when the stream ends first`` () =
-        use stream = new TrickleStream([| 1uy; 2uy; 3uy |])
-        Assert.Throws<IO.EndOfStreamException>(fun () -> stream.AsyncRead 5 |> Async2.RunSynchronously |> ignore)
-        |> ignore
+    module Async2StreamExtensions =
+        open Microsoft.FSharp.Control.Async2Extensions
 
-    [<Fact>]
-    let ``Stream.AsyncRead of a count propagates a failure of the stream`` () =
-        let failure = IO.IOException "read failed"
-        use stream = new FailingStream(failure)
-        let actual = Assert.Throws<IO.IOException>(fun () -> stream.AsyncRead 3 |> Async2.RunSynchronously |> ignore)
-        Assert.Same(failure, actual)
+        [<Fact>]
+        let ``Stream.AsyncRead of a count reads until it has that many bytes`` () =
+            use stream = new TrickleStream([| 1uy .. 5uy |])
+            Assert.Equal<byte array>([| 1uy .. 5uy |], stream.AsyncRead 5 |> Async2.RunSynchronously)
+
+        [<Fact>]
+        let ``Stream.AsyncRead of a count fails when the stream ends first`` () =
+            use stream = new TrickleStream([| 1uy; 2uy; 3uy |])
+            Assert.Throws<IO.EndOfStreamException>(fun () -> stream.AsyncRead 5 |> Async2.RunSynchronously |> ignore)
+            |> ignore
+
+        [<Fact>]
+        let ``Stream.AsyncRead of a count propagates a failure of the stream`` () =
+            let failure = IO.IOException "read failed"
+            use stream = new FailingStream(failure)
+            let actual = Assert.Throws<IO.IOException>(fun () -> stream.AsyncRead 3 |> Async2.RunSynchronously |> ignore)
+            Assert.Same(failure, actual)

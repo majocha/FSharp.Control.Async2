@@ -690,8 +690,10 @@ module Async2TaskLikeExtensions =
             (createTask: AwaitableHelpers.CancellableAwaitable<_, _, _>)
             : Async2<'T> = async2 { return! createTask }
 
-[<AutoOpen>]
-module CommonExtensions =
+/// The `Async2` forms of the `Stream`, `WebRequest` and `WebClient` extensions of FSharp.Core. They have the same
+/// names, so they hide the FSharp.Core forms in a file that opens this module. This module does not open
+/// automatically, so `async` code that uses the FSharp.Core forms continues to compile.
+module Async2Extensions =
     type Stream with
         member stream.AsyncRead(buffer: byte array, ?offset: int, ?count: int) =
             let offset = defaultArg offset 0
@@ -711,20 +713,6 @@ module CommonExtensions =
             let offset = defaultArg offset 0
             let count = defaultArg count (buffer.Length - offset)
             Async2.StartTaskImmediate(fun ct -> stream.WriteAsync(buffer, offset, count, ct))
-
-    /// An observer that passes each value to `callback` and ignores errors and completion.
-    let private observerOf (callback: 'T -> unit) =
-        { new IObserver<'T> with
-            member _.OnNext(value) = callback value
-            member _.OnError(_) = ()
-            member _.OnCompleted() = () }
-
-    type IObservable<'T> with
-        member observable.Add(callback: 'T -> unit) =
-            observable.Subscribe(observerOf callback) |> ignore
-
-        member observable.Subscribe(callback: 'T -> unit) =
-            observable.Subscribe(observerOf callback)
 
     type WebRequest with
         member request.AsyncGetResponse() =
