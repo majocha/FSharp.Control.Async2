@@ -43,11 +43,11 @@ module internal Async2RuntimeHelpers =
         defaultArg token (getDefaultCancellationToken ())
 
     /// Starts `computation` on this thread, with a trampoline of its own.
-    let startImmediate cancellationToken (computation: Async2<'T>) =
+    let startIsolated cancellationToken (computation: Async2<'T>) =
         Async2Start.startIsolated computation.Invocation cancellationToken
 
     let startOnThreadPool cancellationToken (computation: Async2<'T>) =
-        Task.Run<'T>(fun () -> startImmediate cancellationToken computation)
+        Task.Run<'T>(fun () -> startIsolated cancellationToken computation)
 
     /// Runs `continuation` when `task` completes, on the thread that completes it, whatever the outcome.
     let onCompleted (continuation: Task<'T> -> unit) (task: Task<'T>) =
@@ -211,9 +211,9 @@ type Async2 =
             if
                 timeout = Timeout.Infinite
                 && Thread.CurrentThread.IsThreadPoolThread
-                && Async2Builder.isAlreadyBackground ()
+                && AwaitableHelpers.hasNoContext ()
             then
-                computation |> startImmediate ct
+                computation |> startIsolated ct
             else
                 computation |> startOnThreadPool ct
 
@@ -243,7 +243,7 @@ type Async2 =
     static member RunSynchronouslyImmediate
         (computation: Async2<'T>, ?cancellationToken: CancellationToken)
         =
-        let pending = computation |> startImmediate (getToken cancellationToken)
+        let pending = computation |> startIsolated (getToken cancellationToken)
         pending.GetAwaiter().GetResult()
 
     static member Start(computation: Async2<unit>, ?cancellationToken: CancellationToken) =
@@ -264,7 +264,7 @@ type Async2 =
     static member StartChildAsTask(computation: Async2<'T>, ?taskCreationOptions: TaskCreationOptions) : Async2<Task<'T>> =
         async2 {
             let! ct = CurrentCancellationToken
-            return startAsTask startImmediate ct computation taskCreationOptions
+            return startAsTask startIsolated ct computation taskCreationOptions
         }
 
     static member Catch(computation: Async2<'T>) : Async2<Choice<'T, exn>> =
@@ -645,7 +645,7 @@ type Async2 =
             ?cancellationToken: CancellationToken
         ) =
         let cancellationToken = getToken cancellationToken
-        let task = computation |> startImmediate cancellationToken
+        let task = computation |> startIsolated cancellationToken
 
         let invoke () =
             let result =
@@ -669,11 +669,11 @@ type Async2 =
 
     static member StartImmediate(computation: Async2<unit>, ?cancellationToken: CancellationToken) =
         let ct = getToken cancellationToken
-        computation |> startImmediate ct |> ignore
+        computation |> startIsolated ct |> ignore
 
     static member StartImmediateAsTask(computation: Async2<'T>, ?cancellationToken: CancellationToken) =
         let ct = getToken cancellationToken
-        computation |> startImmediate ct
+        computation |> startIsolated ct
 
 [<AutoOpen>]
 module Async2TaskLikeExtensions =

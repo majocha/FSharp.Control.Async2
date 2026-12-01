@@ -39,12 +39,14 @@ module AsyncSeq2ObservableOperations =
                         AsyncSeq2.iter (fun value ->
                             if Volatile.Read(&stopped) = 0 then observer.OnNext value) source
                         |> fun computation -> Async2.StartAsTask(computation, cancellationToken = cts.Token)
-                    running.ContinueWith(fun (completed: Task) ->
-                        if Interlocked.Exchange(&stopped, 1) = 0 then
-                            if completed.IsFaulted then observer.OnError(completed.Exception.InnerException)
-                            elif completed.IsCanceled then observer.OnError(OperationCanceledException(cts.Token))
-                            else observer.OnCompleted()
-                        cts.Dispose())
+                    running.ContinueWith(
+                        (fun (completed: Task) ->
+                            if Interlocked.Exchange(&stopped, 1) = 0 then
+                                if completed.IsFaulted then observer.OnError(completed.Exception.InnerException)
+                                elif completed.IsCanceled then observer.OnError(OperationCanceledException(cts.Token))
+                                else observer.OnCompleted()
+                            cts.Dispose()),
+                        TaskScheduler.Default)
                     |> ignore
                     { new IDisposable with
                         member _.Dispose() =

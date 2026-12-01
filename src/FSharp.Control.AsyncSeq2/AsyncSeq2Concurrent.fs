@@ -128,10 +128,12 @@ module AsyncSeq2ConcurrentOperations =
                             do! stopped
                             linked.Cancel()
                             let! nextError =
-                                next.ContinueWith(fun (task: Task<bool>) ->
-                                    if task.IsFaulted then Some task.Exception.InnerException
-                                    elif task.IsCanceled then Some (OperationCanceledException(linked.Token) :> exn)
-                                    else None)
+                                next.ContinueWith(
+                                    (fun (task: Task<bool>) ->
+                                        if task.IsFaulted then Some task.Exception.InnerException
+                                        elif task.IsCanceled then Some (OperationCanceledException(linked.Token) :> exn)
+                                        else None),
+                                    TaskScheduler.Default)
                             match nextError with
                             | Some (:? OperationCanceledException) when linked.IsCancellationRequested -> ()
                             | Some error -> raise error
@@ -197,7 +199,8 @@ module AsyncSeq2ConcurrentOperations =
                 let left = produce first Choice1Of2
                 let right = produce second Choice2Of2
                 let completed = Task.WhenAll(left, right)
-                completed.ContinueWith(fun (_: Task) -> channel.Writer.TryComplete() |> ignore) |> ignore
+                completed.ContinueWith((fun (_: Task) -> channel.Writer.TryComplete() |> ignore), TaskScheduler.Default)
+                |> ignore
                 try
                     for value in channel.Reader.ReadAllAsync(ct) do
                         yield value

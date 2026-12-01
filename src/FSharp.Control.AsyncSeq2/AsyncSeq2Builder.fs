@@ -328,7 +328,7 @@ module AsyncSeq2BuilderSourceExtensionsMediumPriority =
         member inline _.Source(task: #Task<_>) =
             Async2BuilderSources.ofAwaitable task
 
-        member inline _.Source(computation: Async2<'T>) = Async2Builder.ofAsync2 computation
+        member inline _.Source(computation: Async2<'T>) = Async2BuilderHelpers.ofAsync2 computation
 
         member inline _.Source(computation: Async<'T>) =
             Async2BuilderSources.Source(fun ct -> Async.StartImmediateAsTask(computation, ct) |> AsyncHelpers.Await)

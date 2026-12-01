@@ -14,7 +14,7 @@ module AsyncCompilerRegressionTests =
             computation
         else
             let inner = wrapToQueueDepth (depth - 1) computation
-            Async2<'T>(fun ctx -> inner.StartTrampolined ctx.CancellationToken)
+            Async2<'T>(fun ctx -> inner.StartIsolated ctx.CancellationToken)
 
     type private SingleUseSource<'T>() =
         let mutable source = ManualResetValueTaskSourceCore<'T>()
@@ -55,7 +55,7 @@ module AsyncCompilerRegressionTests =
         if completed then finish ()
         let child = Async2<int>(fun _ -> source.ValueTask.AsTask()) |> wrapToQueueDepth 130
         let parent = async2 { return! child }
-        let running = parent.StartTrampolined CancellationToken.None
+        let running = parent.StartIsolated CancellationToken.None
 
         if not completed then
             Assert.False(running.IsCompleted)
@@ -105,7 +105,7 @@ module AsyncCompilerRegressionTests =
         let failure = InvalidOperationException("factory failed")
         let child = Async2<int>(fun _ -> raise failure) |> wrapToQueueDepth 130
         let parent = async2 { return! child }
-        let running = parent.StartTrampolined CancellationToken.None
+        let running = parent.StartIsolated CancellationToken.None
         let actual = Assert.Throws<InvalidOperationException>(fun () -> running.GetAwaiter().GetResult() |> ignore)
         Assert.Same(failure, actual)
 
@@ -114,7 +114,7 @@ module AsyncCompilerRegressionTests =
         let failure = InvalidOperationException("factory failed")
         let child = Async2<int>(fun _ -> raise failure)
         let parent = async2 { return! child }
-        let running = parent.StartTrampolined CancellationToken.None
+        let running = parent.StartIsolated CancellationToken.None
         let actual = Assert.Throws<InvalidOperationException>(fun () -> running.GetAwaiter().GetResult() |> ignore)
         Assert.Same(failure, actual)
 
@@ -132,7 +132,7 @@ module AsyncCompilerRegressionTests =
                 member _.OnCompleted(_, _, _, _) = raise failure }
         let child = Async2<int>(fun _ -> ValueTask<int>(source, 0s).AsTask()) |> wrapToQueueDepth 130
         let parent = async2 { return! child }
-        let running = parent.StartTrampolined CancellationToken.None
+        let running = parent.StartIsolated CancellationToken.None
         let actual = Assert.Throws<InvalidOperationException>(fun () -> running.GetAwaiter().GetResult() |> ignore)
         Assert.Same(failure, actual)
 
@@ -153,7 +153,7 @@ module AsyncCompilerRegressionTests =
             Assert.Equal("parent", local.Value)
             return result
         }
-        Assert.Equal(42, (parent.StartTrampolined CancellationToken.None).GetAwaiter().GetResult())
+        Assert.Equal(42, (parent.StartIsolated CancellationToken.None).GetAwaiter().GetResult())
 
     [<Fact>]
     let ``Synchronous recursion and completion remain stack safe`` () =

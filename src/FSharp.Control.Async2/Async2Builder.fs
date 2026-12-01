@@ -20,23 +20,19 @@ module AwaitableHelpers =
     type Awaitable<'Awaitable, 'Awaiter, 'TResult
         when 'Awaitable: (member GetAwaiter: unit -> Awaiter<'Awaiter, 'TResult>)> = 'Awaitable
 
-    type ColdAwaitable<'Awaitable, 'Awaiter, 'TResult
-        when 'Awaitable: (member GetAwaiter: unit -> Awaiter<'Awaiter, 'TResult>)> =
-        unit -> 'Awaitable
-
     type CancellableAwaitable<'Awaitable, 'Awaiter, 'TResult
         when 'Awaitable: (member GetAwaiter: unit -> Awaiter<'Awaiter, 'TResult>)> =
         CancellationToken -> 'Awaitable
 
+    /// True when this thread has no SynchronizationContext and the default TaskScheduler, so an await captures
+    /// nothing.
+    let hasNoContext () =
+        isNull SynchronizationContext.Current
+        && obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)
+
     module Awaiter =
         let inline isCompleted (awaiter: Awaiter<_, _>) = awaiter.get_IsCompleted ()
         let inline getResult (awaiter: Awaiter<_, _>) = awaiter.GetResult()
-
-        let inline onCompleted (awaiter: Awaiter<_, _>) continuation =
-            awaiter.OnCompleted continuation
-
-        let inline unsafeOnCompleted (awaiter: Awaiter<_, _>) continuation =
-            awaiter.UnsafeOnCompleted continuation
 
         /// Waits for `awaiter` to complete and returns its result. Only runtime-async code can call it.
         let inline await (awaiter: Awaiter<_, _>) =
@@ -92,8 +88,11 @@ and [<Struct; NoEquality; NoComparison>] internal Handover<'R> =
     }
 
 /// The chain of computations that frames hand over with a final `return!`.
-
-and [<NoEquality; NoComparison; EditorBrowsable(EditorBrowsableState.Never)>] TailChain<'R> = internal { mutable Next: Handover<'R> voption }
+and [<NoEquality; NoComparison; EditorBrowsable(EditorBrowsableState.Never)>] TailChain<'R> =
+    internal
+        {
+            mutable Next: Handover<'R> voption
+        }
 
 /// The context of a frame: the start it belongs to and, when the frame runs in a tail-call chain, the chain.
 and [<Struct; NoEquality; NoComparison; EditorBrowsable(EditorBrowsableState.Never)>] Async2Context<'R> =
@@ -160,12 +159,6 @@ module internal Trampoline =
     let canBounceToTrampoline () =
         obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)
 
-    /// True when this thread has no SynchronizationContext and the default TaskScheduler, so an await captures
-    /// nothing.
-    let hasNoContext () =
-        isNull SynchronizationContext.Current
-        && obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)
-
     /// A child bounced to the thread pool completes on another thread, so under either a SynchronizationContext or
     /// a non-default TaskScheduler the parent's resumption is posted there, which a blocked context never runs.
     let canBounceToThreadPool () = hasNoContext ()
@@ -224,6 +217,15 @@ type ChildAwaiter(start: Async2Start, task: Task) =
     /// Otherwise it never runs again for this start, and the task's own awaiter resumes the parent the same way and
     /// costs less.
     static member IsNeeded(start: Async2Start) = Trampoline.isRunningHere start
+
+    /// Waits in a frame of `start` until its incomplete child `task` completes: through this awaiter when it is
+    /// needed, else through the task's own awaiter. The wait does not read the result. Only runtime-async code can
+    /// call it.
+    static member inline Await(start: Async2Start, task: Task<'T>) =
+        if ChildAwaiter.IsNeeded start then
+            AsyncHelpers.UnsafeAwaitAwaiter(ChildAwaiter(start, task))
+        else
+            AsyncHelpers.UnsafeAwaitAwaiter(task.GetAwaiter())
 
     member _.IsCompleted = task.IsCompleted
     member _.GetResult() = ()
@@ -285,10 +287,7 @@ module ExceptionCache =
     /// Awaits `task`, a child of a frame of `start`, in that frame.
     let inline await (start: Async2Start) (task: Task<'T>) =
         if not task.IsCompleted then
-            if ChildAwaiter.IsNeeded start then
-                AsyncHelpers.UnsafeAwaitAwaiter(ChildAwaiter(start, task))
-            else
-                AsyncHelpers.UnsafeAwaitAwaiter(task.GetAwaiter())
+            ChildAwaiter.Await(start, task)
 
         awaitWith (fun error -> rethrow start error) task
 
@@ -351,11 +350,8 @@ module TailChain =
     /// inline on a thread that has a SynchronizationContext, so the callee of a frame that moved to such a thread
     /// starts on the thread pool.
     let inline private awaitFrame (start: Async2Start) (task: Task<'R>) =
-        if Trampoline.hasNoContext () then
-            if ChildAwaiter.IsNeeded start then
-                AsyncHelpers.UnsafeAwaitAwaiter(ChildAwaiter(start, task))
-            else
-                AsyncHelpers.UnsafeAwaitAwaiter(task.GetAwaiter())
+        if hasNoContext () then
+            ChildAwaiter.Await(start, task)
         else
             AsyncHelpers.UnsafeAwaitAwaiter(ChainFrameAwaiter(start, task))
 
@@ -388,6 +384,10 @@ module TailChain =
 
 module internal Async2Start =
 
+    /// Runs `invocation` as a frame of `start` outside a tail-call chain.
+    let inline private invoke (start: Async2Start) (invocation: Async2Invocation<'T>) =
+        invocation { Start = start; Chain = None }
+
     /// Suspends the frame that awaits it and queues the continuation of that frame on the trampoline of `start`, so
     /// the trampoline resumes it on a shallow stack. Runtime async does not capture a SynchronizationContext for an
     /// awaiter of its own kind, so the trampoline resumes the frame inline under one too.
@@ -406,14 +406,14 @@ module internal Async2Start =
     let private bounceToTrampoline (start: Async2Start) (invocation: Async2Invocation<'T>) : Task<'T> =
         __runtimeAsyncReturn (
             AsyncHelpers.UnsafeAwaitAwaiter(BounceAwaiter start)
-            invocation { Start = start; Chain = None } |> ExceptionCache.await start
+            invoke start invocation |> ExceptionCache.await start
         )
 
     /// Starts a nested computation that is too deep to run inline, after `start` suspended: on a thread pool thread,
     /// which has an empty stack. `Task.Run` flows the execution context into the computation, and the parent resumes
     /// when it completes.
     let private bounceToThreadPool (start: Async2Start) (invocation: Async2Invocation<'T>) =
-        Task.Run<'T>(fun () -> invocation { Start = start; Chain = None })
+        Task.Run<'T>(fun () -> invoke start invocation)
 
     /// Starts with a new start state and runs its synchronous part on this thread with a trampoline below it, so the
     /// caller observes all synchronous progress.
@@ -426,7 +426,7 @@ module internal Async2Start =
                 TrampolineQueue = None
             }
 
-        Trampoline.runSynchronousPart start (fun () -> invocation { Start = start; Chain = None })
+        Trampoline.runSynchronousPart start (fun () -> invoke start invocation)
 
     /// A start nested in another one, which awaits it. It runs inline when the stack has room. On a low stack it
     /// bounces: to the trampoline during the synchronous part of its start, which keeps it on the calling thread, and
@@ -435,16 +435,16 @@ module internal Async2Start =
     /// (see `Trampoline.canBounceToTrampoline` and `canBounceToThreadPool`), it runs inline even on a low stack.
     let start (start: Async2Start) (invocation: Async2Invocation<'T>) =
         if Trampoline.hasStackRoom () then
-            invocation { Start = start; Chain = None }
+            invoke start invocation
         elif Trampoline.isRunningHere start then
             if Trampoline.canBounceToTrampoline () then
                 bounceToTrampoline start invocation
             else
-                invocation { Start = start; Chain = None }
+                invoke start invocation
         elif Trampoline.canBounceToThreadPool () then
             bounceToThreadPool start invocation
         else
-            invocation { Start = start; Chain = None }
+            invoke start invocation
 
 /// Bound with `let!` in `async2` or `asyncSeq2` to read the token the computation was started with,
 /// without starting another computation the way `Async2.CancellationToken` does.
@@ -474,18 +474,19 @@ module Async2BuilderSources =
 type Async2<'T> (invocation: Async2Invocation<'T>) =
 
     /// Builder plumbing: starts a tail callee directly in the caller's frame, or hands it to a tail-call chain.
-    [<System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)>]
+    [<EditorBrowsable(EditorBrowsableState.Never)>]
     member _.Invocation = invocation
 
-    /// Starts this computation with a trampoline of its own, for callers outside builder code that pass no parent.
-    [<System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)>]
+    /// Starts this computation as a start of its own, with its own trampoline, for callers outside builder code that
+    /// pass no parent.
+    [<EditorBrowsable(EditorBrowsableState.Never)>]
     // Keep trampoline internals out of runtime-async inline expansions.
     [<MethodImpl(MethodImplOptions.NoInlining)>]
-    member _.StartTrampolined ct =
+    member _.StartIsolated ct =
         Async2Start.startIsolated invocation ct
 
     /// Builder plumbing: starts this computation nested in `start`.
-    [<System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)>]
+    [<EditorBrowsable(EditorBrowsableState.Never)>]
     [<MethodImpl(MethodImplOptions.NoInlining)>]
     member _.StartNested(start) =
         Async2Start.start start invocation
@@ -495,16 +496,12 @@ type Async2Code<'R, 'T> = Async2Context<'R> -> 'T
 
 open Async2BuilderSources
 
-module Async2Builder =
-    let inline isAlreadyBackground () =
-        isNull SynchronizationContext.Current
-        && obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)
-
+module Async2BuilderHelpers =
     let inline check (cancellationToken: CancellationToken) =
         cancellationToken.ThrowIfCancellationRequested()
 
     let inline ofAsync2 (computation: Async2<'T>) =
-        Source(fun ct -> computation.StartTrampolined ct |> ExceptionCache.awaitOutside)
+        Source(fun ct -> computation.StartIsolated ct |> ExceptionCache.awaitOutside)
 
     /// Starts `computation` nested in the start of the frame with context `ctx`, and waits for its result.
     ///
@@ -514,7 +511,7 @@ module Async2Builder =
     let inline awaitNested (ctx: Async2Context<'R>) (computation: Async2<'T>) =
         computation.StartNested ctx.Start |> ExceptionCache.await ctx.Start
 
-open Async2Builder
+open Async2BuilderHelpers
 
 type Async2Builder() =
 

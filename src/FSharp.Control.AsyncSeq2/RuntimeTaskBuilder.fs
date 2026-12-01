@@ -23,10 +23,6 @@ module RuntimeAsyncBuilderHelpers =
 
 open RuntimeAsyncBuilderHelpers
 
-module RuntimeAsyncBuilder =
-    let inline isAlreadyBackground () =
-        isNull SynchronizationContext.Current && obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)
-
 type RuntimeAsyncBuilder() =
 
     member inline _.Delay([<InlineIfLambda>] generator: unit -> 'T) = generator
@@ -104,13 +100,11 @@ module RuntimeAsyncBuilderAwaitableExtensionsHighPriority =
         member inline _.Source(task: ValueTask) = Started(fun () -> task |> AsyncHelpers.Await)
         // Bind also cold-start Async2 computations
         member inline _.Source(computation: Async2<'T>) =
-            Started(fun () -> computation.StartTrampolined CancellationToken.None |> ExceptionCache.awaitOutside)
+            Started(fun () -> computation.StartIsolated CancellationToken.None |> ExceptionCache.awaitOutside)
 
 [<AutoOpen>]
 module RuntimeTask =
 
-    open RuntimeAsyncBuilder
-    
     type RuntimeTaskBuilder() =
         inherit RuntimeAsyncBuilder()
         member inline _.Run([<InlineIfLambda>] code) : Task<'T> =
@@ -121,7 +115,7 @@ module RuntimeTask =
     type BackgroundRuntimeTaskBuilder() =
         inherit RuntimeAsyncBuilder()
         member inline _.Run([<InlineIfLambda>] code: unit -> 'T) : Task<'T> =
-            if isAlreadyBackground() then
+            if hasNoContext () then
                 __runtimeAsyncReturn(code())
             else
             Task.Run<'T>(fun () -> __runtimeAsyncReturn (code()))

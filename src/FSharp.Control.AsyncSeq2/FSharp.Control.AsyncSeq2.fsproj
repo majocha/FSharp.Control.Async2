@@ -18,7 +18,6 @@
     <Compile Include="AsyncSeq2Src.fs" />
     <Compile Include="AsyncSeq2Concurrent.fs" />
     <Compile Include="AsyncSeq2Observable.fs" />
-    <Compile Include="TaskSeqTaskExtensions.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\FSharp.Control.Async2\FSharp.Control.Async2.fsproj" />

@@ -1,6 +1,5 @@
 namespace Microsoft.FSharp.Control.AsyncSeq2Implementation
 
-open System
 open System.Threading.Tasks
 
 module ValueTask =
@@ -15,12 +14,6 @@ module ValueTask =
             let! _ = valueTask
             return ()
         }
-
-    [<Obsolete "From version 0.4.0 onward, 'ValueTask.FromResult' is deprecated in favor of 'ValueTask.fromResult'. It will be removed in an upcoming release.">]
-    let inline FromResult (value: 'T) = ValueTask<'T> value
-
-    [<Obsolete "From version 0.4.0 onward, 'ValueTask.ofIValueTaskSource' is deprecated in favor of 'ValueTask.ofSource'. It will be removed in an upcoming release.">]
-    let inline ofIValueTaskSource taskSource version = ofSource taskSource version
 
 module Task =
     let inline fromResult (value: 'U) : Task<'U> = Task.FromResult value
