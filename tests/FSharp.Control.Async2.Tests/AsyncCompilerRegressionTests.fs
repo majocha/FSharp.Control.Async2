@@ -642,6 +642,158 @@ module AsyncCompatibilityTests =
         }
         Assert.Equal("root", Async2.RunSynchronously root)
 
+    /// A frame that suppresses the flow of its ExecutionContext and then does a final `return!`. The flow stays
+    /// suppressed until the frame finishes, so the callee has to start in that suppressed context.
+    let private suppressingTailCall (local: AsyncLocal<string>) (before: Async2<unit>) =
+        let leaf = async2 { return local.Value, ExecutionContext.IsFlowSuppressed() }
+        let middle = async2 {
+            do! before
+            local.Value <- "middle"
+            ExecutionContext.SuppressFlow() |> ignore
+            return! leaf
+        }
+        async2 {
+            local.Value <- "root"
+            return! middle
+        }
+
+    [<Fact>]
+    let ``Tail call keeps the suppressed ExecutionContext of the calling frame`` () =
+        let local = AsyncLocal<string>()
+        let value, suppressed = Async2.RunSynchronously(suppressingTailCall local (async2 { return () }))
+        Assert.Equal("middle", value)
+        Assert.True suppressed
+
+    [<Fact>]
+    let ``Tail call keeps the suppressed ExecutionContext of the calling frame after it resumes`` () =
+        let local = AsyncLocal<string>()
+        let value, suppressed = Async2.RunSynchronously(suppressingTailCall local (async2 { do! Task.Yield() }))
+        Assert.Equal("middle", value)
+        Assert.True suppressed
+
+    /// Each frame suppresses the flow of its ExecutionContext, then does a final `return!`. The last frame returns
+    /// the number of frames on the stack.
+    let rec private suppressedCountDown (n: int) : Async2<int> = async2 {
+        if not (ExecutionContext.IsFlowSuppressed()) then
+            ExecutionContext.SuppressFlow() |> ignore
+
+        if n = 0 then
+            return Diagnostics.StackTrace().FrameCount
+        else
+            return! suppressedCountDown (n - 1)
+    }
+
+    [<Fact>]
+    let ``Tail recursion with suppressed ExecutionContext flow does not grow the stack`` () =
+        let shallow = Async2.RunSynchronouslyImmediate(suppressedCountDown 1)
+        let deep = Async2.RunSynchronouslyImmediate(suppressedCountDown 1_000)
+        Assert.True(deep - shallow < 50, $"The stack grew from {shallow} to {deep} frames")
+
+    /// A SynchronizationContext that runs each posted callback on the thread pool, with itself as the current
+    /// context, like a UI context that a frame can leave with `ConfigureAwait(false)`.
+    type private PoolContext() =
+        inherit SynchronizationContext()
+
+        override this.Post(callback, state) =
+            ThreadPool.QueueUserWorkItem(fun _ ->
+                SynchronizationContext.SetSynchronizationContext this
+
+                try
+                    callback.Invoke state
+                finally
+                    SynchronizationContext.SetSynchronizationContext null)
+            |> ignore
+
+        override this.CreateCopy() = this
+
+    /// Starts `root` under `context` on this thread and waits for its result.
+    let private runUnder (context: SynchronizationContext) (root: Async2<'T>) =
+        let previous = SynchronizationContext.Current
+        SynchronizationContext.SetSynchronizationContext context
+
+        let running =
+            try
+                Async2.StartImmediateAsTask root
+            finally
+                SynchronizationContext.SetSynchronizationContext previous
+
+        running.Result
+
+    /// The chain starts under a context. A frame of the chain leaves the context, then does a final `return!`. The
+    /// callee has to start where the frame was, as it does without the tail call, and the frame that started the chain
+    /// has to resume under the context. Returns whether the callee and that frame ran under the context.
+    let private tailCallAfterLeavingContext (before: Async2<unit>) =
+        let context = PoolContext()
+        let leaf = async2 { return obj.ReferenceEquals(SynchronizationContext.Current, context) }
+        let middle = async2 {
+            do! Task.Delay(10).ConfigureAwait(false)
+            return! leaf
+        }
+        let root = async2 {
+            do! before
+            let! leafUnderContext = async2 { return! middle }
+            return leafUnderContext, obj.ReferenceEquals(SynchronizationContext.Current, context)
+        }
+        runUnder context root
+
+    [<Fact>]
+    let ``Tail call starts the callee where the calling frame left the SynchronizationContext`` () =
+        let leafUnderContext, rootUnderContext = tailCallAfterLeavingContext (async2 { return () })
+        Assert.False(leafUnderContext, "The callee went back to the SynchronizationContext")
+        Assert.True(rootUnderContext, "The caller of the chain did not resume under the SynchronizationContext")
+
+    [<Fact>]
+    let ``Tail call starts the callee where the calling frame left the SynchronizationContext after the start suspended`` () =
+        let leafUnderContext, rootUnderContext = tailCallAfterLeavingContext (async2 { do! Task.Yield() })
+        Assert.False(leafUnderContext, "The callee went back to the SynchronizationContext")
+        Assert.True(rootUnderContext, "The caller of the chain did not resume under the SynchronizationContext")
+
+    /// The chain starts under a context, and a frame of the chain suspends and resumes under it, as a frame on a UI
+    /// thread does. The callee of its final `return!` has to start under the context too, as it does without the
+    /// tail call. Returns whether the callee ran under the context.
+    let private tailCallAfterResumingUnderContext (before: Async2<unit>) =
+        let context = PoolContext()
+        let leaf = async2 { return obj.ReferenceEquals(SynchronizationContext.Current, context) }
+        let middle = async2 {
+            do! Task.Delay 10
+            return! leaf
+        }
+        let root = async2 {
+            do! before
+            return! middle
+        }
+        runUnder context root
+
+    [<Fact>]
+    let ``Tail call starts the callee under the SynchronizationContext that the calling frame resumed under`` () =
+        Assert.True(tailCallAfterResumingUnderContext (async2 { return () }), "The callee left the SynchronizationContext")
+
+    [<Fact>]
+    let ``Tail call starts the callee under the SynchronizationContext that the calling frame resumed under after the start suspended`` () =
+        Assert.True(tailCallAfterResumingUnderContext (async2 { do! Task.Yield() }), "The callee left the SynchronizationContext")
+
+    [<Fact>]
+    let ``Tail call starts the callee under the SynchronizationContext that the calling frame installed`` () =
+        let installed = PoolContext()
+        let outer = SynchronizationContext.Current
+        let leaf = async2 { return obj.ReferenceEquals(SynchronizationContext.Current, installed) }
+        let middle = async2 {
+            SynchronizationContext.SetSynchronizationContext installed
+            return! leaf
+        }
+        let root = async2 {
+            let! leafUnderInstalled = async2 { return! middle }
+            return leafUnderInstalled, obj.ReferenceEquals(SynchronizationContext.Current, outer)
+        }
+
+        try
+            let leafUnderInstalled, rootUnderOuter = Async2.RunSynchronouslyImmediate root
+            Assert.True(leafUnderInstalled, "The callee did not start under the installed SynchronizationContext")
+            Assert.True(rootUnderOuter, "The installed SynchronizationContext leaked into the caller of the chain")
+            Assert.Same(outer, SynchronizationContext.Current)
+        finally
+            SynchronizationContext.SetSynchronizationContext outer
+
     let rec private yieldingCountDown (n: int) : Async2<int> = async2 {
         do! Task.Yield()
         if n = 0 then return 0 else return! yieldingCountDown (n - 1)

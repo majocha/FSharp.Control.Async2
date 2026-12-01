@@ -75,11 +75,20 @@ type Async2Start =
 
 type Async2Invocation<'R> = Async2Context<'R> -> Task<'R>
 
-/// A computation that a frame of a tail-call chain hands over, with the execution context it has to start in.
+/// A computation that a frame of a tail-call chain hands over, with the flow state of the frame that it has to start
+/// in.
 and [<Struct; NoEquality; NoComparison>] internal Handover<'R> =
     {
         Invocation: Async2Invocation<'R>
-        Context: ExecutionContext voption
+
+        /// The execution context of the frame, captured with flow enabled.
+        Context: ExecutionContext
+
+        /// True when the frame suppressed the flow of its execution context.
+        FlowSuppressed: bool
+
+        /// The SynchronizationContext of the frame.
+        SynchronizationContext: SynchronizationContext
     }
 
 /// The chain of computations that frames hand over with a final `return!`.
@@ -178,6 +187,35 @@ module internal Trampoline =
                 else
                     resume.Invoke())
 
+    /// Resumes a tail-call chain when its frame `task` completes, on the thread where it completes, with no capture of
+    /// the SynchronizationContext or TaskScheduler. An await that does not capture them still does not resume inline
+    /// on a thread that has a SynchronizationContext: it queues the resumption to the thread pool. A continuation that
+    /// runs synchronously on the default scheduler resumes inline there too. During the synchronous part of `start`,
+    /// a frame that completes from the trampoline resumes the chain from the trampoline, as in `resumeAfter`.
+    let resumeChainAfter (start: Async2Start) (task: Task) (resume: Action) =
+        task.ContinueWith(
+            (fun (_: Task) ->
+                if isRunningHere start then
+                    enqueue start resume
+                else
+                    resume.Invoke()),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        )
+        |> ignore
+
+/// Builder plumbing: the awaiter that a tail-call chain of `start` waits on for an incomplete frame `task`. See
+/// `Trampoline.resumeChainAfter`.
+[<Struct; NoEquality; NoComparison; EditorBrowsable(EditorBrowsableState.Never)>]
+type ChainFrameAwaiter(start: Async2Start, task: Task) =
+    member _.IsCompleted = task.IsCompleted
+    member _.GetResult() = ()
+
+    interface ICriticalNotifyCompletion with
+        member _.OnCompleted resume = Trampoline.resumeChainAfter start task resume
+        member _.UnsafeOnCompleted resume = Trampoline.resumeChainAfter start task resume
+
 /// Builder plumbing: the awaiter a frame of `start` waits on for an incomplete child `task` during the synchronous
 /// part of the start. See `Trampoline.resumeAfter`.
 [<Struct; NoEquality; NoComparison; EditorBrowsable(EditorBrowsableState.Never)>]
@@ -263,24 +301,60 @@ module internal ExecutionContext =
         if not (obj.ReferenceEquals(context, ExecutionContext.Capture())) then
             ExecutionContext.Restore context
 
+    /// Captures the execution context of this thread, also while its flow is suppressed, when `Capture` returns
+    /// null. The flow is then enabled for the capture only.
+    let captureWithFlow (suppressed: bool) =
+        if suppressed then
+            ExecutionContext.RestoreFlow()
+            let context = ExecutionContext.Capture()
+            ExecutionContext.SuppressFlow() |> ignore
+            context
+        else
+            ExecutionContext.Capture()
+
 /// Runs a tail-call chain: the computation of the final `return!` that started the chain, then each computation that
 /// a frame of the chain hands over with its own final `return!`. A handing frame finishes before its callee starts,
 /// so the chain runs on a stack and in memory that do not grow with its length.
 module TailChain =
 
     /// Builder plumbing: hands over the computation that runs after the calling frame finishes. Finishing reverts the
-    /// execution context of the frame, so the callee keeps the one it was handed over in.
+    /// execution context and the SynchronizationContext of the frame, so the handover keeps them, with the
+    /// suppression of the flow, for the callee.
     let handOver (chain: TailChain<'R>) (invocation: Async2Invocation<'R>) =
+        let suppressed = ExecutionContext.IsFlowSuppressed()
+
         chain.Next <-
             ValueSome
                 {
                     Invocation = invocation
-                    Context = ValueOption.ofObj (ExecutionContext.Capture())
+                    Context = ExecutionContext.captureWithFlow suppressed
+                    FlowSuppressed = suppressed
+                    SynchronizationContext = SynchronizationContext.Current
                 }
+
+    /// Makes the flow state of `handover` the state of this thread, as it was in the frame that handed over. Runtime
+    /// async restores the state of the caller of `run` when it returns or suspends.
+    let private apply (handover: Handover<'R>) =
+        ExecutionContext.switchTo handover.Context
+
+        if handover.FlowSuppressed && not (ExecutionContext.IsFlowSuppressed()) then
+            ExecutionContext.SuppressFlow() |> ignore
+
+        if not (obj.ReferenceEquals(SynchronizationContext.Current, handover.SynchronizationContext)) then
+            SynchronizationContext.SetSynchronizationContext handover.SynchronizationContext
 
     /// Builder plumbing: runs the chain from `first` and returns the outcome of its last frame. It waits for each
     /// frame that suspends. When it returns or suspends, runtime async restores the execution context of the caller.
     /// The frames of the chain hand over computations of the same result type `'R` as `first`.
+    ///
+    /// The wait for a frame does not capture the SynchronizationContext or TaskScheduler, and it resumes on the thread
+    /// where the frame completes (see `Trampoline.resumeChainAfter`). A frame that hands over finishes where its final
+    /// `return!` runs, so the callee starts there, as it does without the tail call. The frame that started the chain
+    /// awaits the task of the chain, and it resumes through its own context.
+    ///
+    /// When the chain waits with no SynchronizationContext and the default TaskScheduler, it uses the task's own
+    /// awaiter, which costs less. That awaiter does not resume inline on a thread that has a SynchronizationContext,
+    /// so the callee of a frame that moved to such a thread starts on the thread pool.
     let run (start: Async2Start) (first: Async2Invocation<'R>) : Task<'R> =
         __runtimeAsyncReturn (
             let chain = { Next = ValueNone }
@@ -290,19 +364,24 @@ module TailChain =
 
             while running do
                 if not task.IsCompleted then
-                    if ChildAwaiter.IsNeeded start then
-                        AsyncHelpers.UnsafeAwaitAwaiter(ChildAwaiter(start, task))
+                    if
+                        isNull SynchronizationContext.Current
+                        && obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)
+                    then
+                        // Nothing to capture: the task's own awaiter resumes where the frame completes, at a lower
+                        // cost than a continuation task.
+                        if ChildAwaiter.IsNeeded start then
+                            AsyncHelpers.UnsafeAwaitAwaiter(ChildAwaiter(start, task))
+                        else
+                            AsyncHelpers.UnsafeAwaitAwaiter(task.GetAwaiter())
                     else
-                        AsyncHelpers.UnsafeAwaitAwaiter(task.GetAwaiter())
+                        AsyncHelpers.UnsafeAwaitAwaiter(ChainFrameAwaiter(start, task))
 
                 match chain.Next with
                 | ValueSome handover when task.IsCompletedSuccessfully ->
                     chain.Next <- ValueNone
 
-                    match handover.Context with
-                    | ValueSome context -> ExecutionContext.switchTo context
-                    | ValueNone -> ()
-
+                    apply handover
                     task <- handover.Invocation ctx
                 | _ ->
                     // The frame returned a value or failed: the chain is complete.
