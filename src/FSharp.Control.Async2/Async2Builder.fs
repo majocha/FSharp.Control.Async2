@@ -75,8 +75,8 @@ type Async2Start =
 
 type Async2Invocation<'R> = Async2Context<'R> -> Task<'R>
 
-/// A computation that a frame of a tail-call chain hands over, with the flow state of the frame that it has to start
-/// in.
+/// A computation that a frame of a tail-call chain hands over, with the flow state of that frame, in which the
+/// computation has to start.
 and [<Struct; NoEquality; NoComparison>] internal Handover<'R> =
     {
         Invocation: Async2Invocation<'R>
@@ -160,11 +160,22 @@ module internal Trampoline =
     let canBounceToTrampoline () =
         obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)
 
-    /// A child bounced to the thread pool completes on another thread, so under either a SynchronizationContext or
-    /// a non-default TaskScheduler the parent's resumption is posted there, which a blocked context never runs.
-    let canBounceToThreadPool () =
+    /// True when this thread has no SynchronizationContext and the default TaskScheduler, so an await captures
+    /// nothing.
+    let hasNoContext () =
         isNull SynchronizationContext.Current
         && obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)
+
+    /// A child bounced to the thread pool completes on another thread, so under either a SynchronizationContext or
+    /// a non-default TaskScheduler the parent's resumption is posted there, which a blocked context never runs.
+    let canBounceToThreadPool () = hasNoContext ()
+
+    /// Resumes a frame of `start`: from the trampoline while it runs on this thread, else at once.
+    let private resumeFrame (start: Async2Start) (resume: Action) =
+        if isRunningHere start then
+            enqueue start resume
+        else
+            resume.Invoke()
 
     /// Resumes a parent frame when its child `task` completes. A child completes inside the resumption of its own
     /// frames, so when a deep chain of suspended frames unwinds, each parent would resume inside its child's
@@ -179,36 +190,25 @@ module internal Trampoline =
     /// Otherwise the task's own awaiter resumes the parent, which captures the SynchronizationContext or TaskScheduler
     /// as any await does.
     let resumeAfter (start: Async2Start) (task: Task) (resume: Action) =
-        task
-            .GetAwaiter()
-            .UnsafeOnCompleted(fun () ->
-                if isRunningHere start then
-                    enqueue start resume
-                else
-                    resume.Invoke())
+        task.GetAwaiter().UnsafeOnCompleted(fun () -> resumeFrame start resume)
 
-    /// Resumes a tail-call chain when its frame `task` completes, on the thread where it completes, with no capture of
-    /// the SynchronizationContext or TaskScheduler. An await that does not capture them still does not resume inline
-    /// on a thread that has a SynchronizationContext: it queues the resumption to the thread pool. A continuation that
-    /// runs synchronously on the default scheduler resumes inline there too. During the synchronous part of `start`,
-    /// a frame that completes from the trampoline resumes the chain from the trampoline, as in `resumeAfter`.
+    /// Resumes a tail-call chain when its frame `task` completes, on the thread where the frame completes. An await
+    /// without a captured context does not resume inline on a thread that has a SynchronizationContext: it queues the
+    /// resumption to the thread pool. A continuation that runs synchronously on the default scheduler runs inline
+    /// there. During the synchronous part of `start`, the chain resumes from the trampoline, as in `resumeAfter`.
     let resumeChainAfter (start: Async2Start) (task: Task) (resume: Action) =
         task.ContinueWith(
-            (fun (_: Task) ->
-                if isRunningHere start then
-                    enqueue start resume
-                else
-                    resume.Invoke()),
+            (fun (_: Task) -> resumeFrame start resume),
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default
         )
         |> ignore
 
-/// Builder plumbing: the awaiter that a tail-call chain of `start` waits on for an incomplete frame `task`. See
-/// `Trampoline.resumeChainAfter`.
-[<Struct; NoEquality; NoComparison; EditorBrowsable(EditorBrowsableState.Never)>]
-type ChainFrameAwaiter(start: Async2Start, task: Task) =
+/// The awaiter that a tail-call chain of `start` waits on for an incomplete frame `task` under a
+/// SynchronizationContext or a non-default TaskScheduler. See `Trampoline.resumeChainAfter`.
+[<Struct; NoEquality; NoComparison>]
+type internal ChainFrameAwaiter(start: Async2Start, task: Task) =
     member _.IsCompleted = task.IsCompleted
     member _.GetResult() = ()
 
@@ -332,8 +332,7 @@ module TailChain =
                     SynchronizationContext = SynchronizationContext.Current
                 }
 
-    /// Makes the flow state of `handover` the state of this thread, as it was in the frame that handed over. Runtime
-    /// async restores the state of the caller of `run` when it returns or suspends.
+    /// Makes the flow state of `handover` the state of this thread, as it was in the frame that handed over.
     let private apply (handover: Handover<'R>) =
         ExecutionContext.switchTo handover.Context
 
@@ -343,18 +342,27 @@ module TailChain =
         if not (obj.ReferenceEquals(SynchronizationContext.Current, handover.SynchronizationContext)) then
             SynchronizationContext.SetSynchronizationContext handover.SynchronizationContext
 
+    /// Waits for the incomplete frame `task` of a chain of `start`. The wait does not capture the
+    /// SynchronizationContext or TaskScheduler: the chain resumes on the thread where the frame completes. A frame
+    /// that hands over finishes where its final `return!` runs, so the callee starts there, as it does without the
+    /// tail call.
+    ///
+    /// With no context, the task's own awaiter costs less than a continuation task. That awaiter does not resume
+    /// inline on a thread that has a SynchronizationContext, so the callee of a frame that moved to such a thread
+    /// starts on the thread pool.
+    let inline private awaitFrame (start: Async2Start) (task: Task<'R>) =
+        if Trampoline.hasNoContext () then
+            if ChildAwaiter.IsNeeded start then
+                AsyncHelpers.UnsafeAwaitAwaiter(ChildAwaiter(start, task))
+            else
+                AsyncHelpers.UnsafeAwaitAwaiter(task.GetAwaiter())
+        else
+            AsyncHelpers.UnsafeAwaitAwaiter(ChainFrameAwaiter(start, task))
+
     /// Builder plumbing: runs the chain from `first` and returns the outcome of its last frame. It waits for each
-    /// frame that suspends. When it returns or suspends, runtime async restores the execution context of the caller.
-    /// The frames of the chain hand over computations of the same result type `'R` as `first`.
-    ///
-    /// The wait for a frame does not capture the SynchronizationContext or TaskScheduler, and it resumes on the thread
-    /// where the frame completes (see `Trampoline.resumeChainAfter`). A frame that hands over finishes where its final
-    /// `return!` runs, so the callee starts there, as it does without the tail call. The frame that started the chain
-    /// awaits the task of the chain, and it resumes through its own context.
-    ///
-    /// When the chain waits with no SynchronizationContext and the default TaskScheduler, it uses the task's own
-    /// awaiter, which costs less. That awaiter does not resume inline on a thread that has a SynchronizationContext,
-    /// so the callee of a frame that moved to such a thread starts on the thread pool.
+    /// frame that suspends (see `awaitFrame`). When it returns or suspends, runtime async restores the execution
+    /// context and the SynchronizationContext of the caller, and the frame that started the chain resumes through its
+    /// own context. The frames of the chain hand over computations of the same result type `'R` as `first`.
     let run (start: Async2Start) (first: Async2Invocation<'R>) : Task<'R> =
         __runtimeAsyncReturn (
             let chain = { Next = ValueNone }
@@ -364,23 +372,11 @@ module TailChain =
 
             while running do
                 if not task.IsCompleted then
-                    if
-                        isNull SynchronizationContext.Current
-                        && obj.ReferenceEquals(TaskScheduler.Current, TaskScheduler.Default)
-                    then
-                        // Nothing to capture: the task's own awaiter resumes where the frame completes, at a lower
-                        // cost than a continuation task.
-                        if ChildAwaiter.IsNeeded start then
-                            AsyncHelpers.UnsafeAwaitAwaiter(ChildAwaiter(start, task))
-                        else
-                            AsyncHelpers.UnsafeAwaitAwaiter(task.GetAwaiter())
-                    else
-                        AsyncHelpers.UnsafeAwaitAwaiter(ChainFrameAwaiter(start, task))
+                    awaitFrame start task
 
                 match chain.Next with
                 | ValueSome handover when task.IsCompletedSuccessfully ->
                     chain.Next <- ValueNone
-
                     apply handover
                     task <- handover.Invocation ctx
                 | _ ->
