@@ -517,10 +517,17 @@ type Async2Builder() =
 
     // The code type of the builder is `Async2Context -> 'T`: the context of the frame is passed along as state to
     // every delayed continuation.
+    //
+    // The members apply a generator, a loop body, a handler or a continuation in two steps, as `(generator ()) ctx`,
+    // and not as `generator () ctx`. The optimizer reduces the application of a lambda to two arguments only when
+    // the lambda takes both. The lambda of a generator takes only `()`, and its body often starts with a `let` or a
+    // statement before the lambda of `ctx`. Then the closures stay, and each `let mutable` that they capture becomes a
+    // ref cell. A loop then allocates on each iteration. With two applications, the optimizer reduces
+    // `generator ()` first. Then it finds the lambda at the end of the result and reduces its application to `ctx`.
     member inline _.Delay([<InlineIfLambda>] generator: unit -> Async2Code<'R, 'T>) : Async2Code<'R, 'T> =
         fun ctx ->
             check ctx.CancellationToken
-            generator () ctx
+            (generator ()) ctx
 
     member inline _.Zero() : Async2Code<'R, unit> =
         fun ctx ->
@@ -534,9 +541,13 @@ type Async2Builder() =
 
     member inline _.Combine([<InlineIfLambda>] first: Async2Code<'R, unit>, [<InlineIfLambda>] second: Async2Code<'R, 'T>)
         : Async2Code<'R, 'T> =
+        // `first` is not always a lambda: an `if` or a `match` gives a different code in each branch. The optimizer
+        // puts such a value into its application only when the application comes first, before the check. Then it
+        // applies each branch directly, and no closure stays. It does this only for two branches or fewer, so a
+        // `match` of three cases or more keeps its closures.
         fun ctx ->
-            check ctx.CancellationToken
             first ctx
+            check ctx.CancellationToken
             second ctx
 
     member inline _.TryWith ([<InlineIfLambda>] body, [<InlineIfLambda>] handler) : Async2Code<'R, 'T> =
@@ -550,7 +561,7 @@ type Async2Builder() =
                 // If the parent captured the trace again at each such frame, the trace would grow by one
                 // section per frame. A handler that returns has handled the failure.
                 check ctx.CancellationToken
-                let result = handler error ctx
+                let result = (handler error) ctx
                 ExceptionCache.handled ctx.Start
                 result
 
@@ -566,11 +577,11 @@ type Async2Builder() =
         fun ctx ->
             try
                 check ctx.CancellationToken
-                body resource ctx
+                (body resource) ctx
             finally
                 if not (isNull (box resource)) then resource.Dispose()
 
-    member inline _.While(guard: unit -> bool, [<InlineIfLambda>] body) : Async2Code<'R, unit> =
+    member inline _.While([<InlineIfLambda>] guard: unit -> bool, [<InlineIfLambda>] body) : Async2Code<'R, unit> =
         fun ctx ->
             while guard () do
                 check ctx.CancellationToken
@@ -581,13 +592,13 @@ type Async2Builder() =
         fun ctx ->
             for item in sequence do
                 check ctx.CancellationToken
-                body item ctx
+                (body item) ctx
             check ctx.CancellationToken
 
     member inline _.Bind([<InlineIfLambda>] source: Source<'T>, [<InlineIfLambda>] continuation) : Async2Code<'R, 'U> =
         fun ctx ->
             check ctx.CancellationToken
-            continuation (source.Invoke ctx.CancellationToken) ctx
+            (continuation (source.Invoke ctx.CancellationToken)) ctx
 
     member inline _.ReturnFrom([<InlineIfLambda>] source: Source<'T>) : Async2Code<'R, 'T> =
         fun ctx -> source.Invoke ctx.CancellationToken
@@ -620,7 +631,7 @@ type Async2Builder() =
     member inline _.Bind(computation: Async2<'T>, [<InlineIfLambda>] continuation) : Async2Code<'R, 'U> =
         fun ctx ->
             check ctx.CancellationToken
-            continuation (awaitNested ctx computation) ctx
+            (continuation (awaitNested ctx computation)) ctx
 
     member inline _.MergeSources(left: Async2<'A>, [<InlineIfLambda>] right: Source<'B>) =
         merge (ofAsync2 left) right
@@ -638,7 +649,7 @@ module Async2BuilderAsyncDisposableExtensions =
             fun ctx ->
                 try
                     check ctx.CancellationToken
-                    body resource ctx
+                    (body resource) ctx
                 finally
                     if not (isNull (box resource)) then
                         resource.DisposeAsync() |> AsyncHelpers.Await
@@ -651,7 +662,7 @@ module Async2BuilderAsyncDisposableExtensions =
                          while enumerator.MoveNextAsync()
                                |> AsyncHelpers.Await do
                              check ctx.CancellationToken
-                             body enumerator.Current ctx
+                             (body enumerator.Current) ctx
                          check ctx.CancellationToken)
                     ctx
 

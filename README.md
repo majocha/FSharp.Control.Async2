@@ -96,7 +96,7 @@ test files, each adjusted for the differences above.
 
 ## Benchmarks
 
-`benchmarks/FSharp.Control.Async2.Benchmarks` has three kinds of benchmark.
+`benchmarks/FSharp.Control.Async2.Benchmarks` has four kinds of benchmark.
 
 `RecursiveComputationBenchmarks` measures `async2` alone on eight workloads
 (recursion, cancellation, exceptions, `try/with` and `try/finally` at every
@@ -105,6 +105,10 @@ level) at depths 16, 256 and 2048, awaiting `Task.Yield()` every 16 levels.
 `TopLevelStartBenchmarks` measures many short starts that have no parent
 computation: `let!` of an `Async2` in `asyncSeq2`, `StartImmediateAsTask`,
 short tail-call chains that suspend, and deep synchronous recursion.
+
+`LoopBenchmarks` measures `while` and `for` loops that do not suspend, at 16
+and 128 iterations, with tail recursion for comparison. A loop allocates nothing
+on each iteration, so its allocation does not change with the count.
 
 The scenario benchmarks write one application workload three times, with
 `async` (the baseline), `async2` and `task`, each as it is usually written in
