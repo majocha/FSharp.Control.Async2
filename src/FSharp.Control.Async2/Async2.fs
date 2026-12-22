@@ -313,7 +313,22 @@ type Async2 =
     static member OnCancel(interruption: unit -> unit) : Async2<IDisposable> =
         async2 {
             let! ct = CurrentCancellationToken
-            return ct.Register(Action interruption) :> IDisposable
+
+            // As in FSharp.Core, an exception from `interruption` is ignored.
+            let registration =
+                ct.Register(fun () ->
+                    try
+                        interruption ()
+                    with _ ->
+                        ())
+
+            return
+                { new IDisposable with
+                    member _.Dispose() =
+                        // The cancellation can end the computation, which disposes this, before it gets to
+                        // `interruption`. So after a cancellation the registration must stay.
+                        if not ct.IsCancellationRequested then
+                            registration.Dispose() }
         }
 
     static member StartChild

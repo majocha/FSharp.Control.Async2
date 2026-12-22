@@ -277,6 +277,35 @@ type AsyncModule() =
             }
         Async2.RunSynchronously test
 
+    /// A cancellation that ends the computation can dispose the holder before it gets to the handler. Here, a callback
+    /// that is registered later, and so runs first, disposes the holder.
+    [<Fact>]
+    member _.``OnCancel runs its handler when the cancellation disposes the holder first``() =
+        let check (start: (unit -> unit) -> CancellationToken -> Task<IDisposable>) =
+            use cts = new CancellationTokenSource()
+            let mutable calls = 0
+            let holder = (start (fun () -> calls <- calls + 1) cts.Token).Result
+            use _ = cts.Token.Register(fun () -> holder.Dispose())
+            cts.Cancel()
+            holder.Dispose()
+            Assert.Equal(1, calls)
+
+        check (fun handler ct -> Async.StartImmediateAsTask(Async.OnCancel handler, ct))
+        check (fun handler ct -> Async2.StartImmediateAsTask(Async2.OnCancel handler, ct))
+
+    [<Fact>]
+    member _.``OnCancel does not run its handler after the holder is disposed, and ignores its exception``() =
+        let check (start: (unit -> unit) -> CancellationToken -> Task<IDisposable>) =
+            use cts = new CancellationTokenSource()
+            let mutable calls = 0
+            (start (fun () -> calls <- calls + 1) cts.Token).Result.Dispose()
+            use _ = (start (fun () -> failwith "handler") cts.Token).Result
+            cts.Cancel()
+            Assert.Equal(0, calls)
+
+        check (fun handler ct -> Async.StartImmediateAsTask(Async.OnCancel handler, ct))
+        check (fun handler ct -> Async2.StartImmediateAsTask(Async2.OnCancel handler, ct))
+
     [<Fact(Skip="test is flaky: https://github.com/dotnet/fsharp/issues/11586")>]
     member _.``OnCancel.RaceBetweenCancellationHandlerAndDisposingHandlerRegistration``() =
         let test() =
