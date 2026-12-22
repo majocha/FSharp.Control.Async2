@@ -1241,6 +1241,87 @@ module AsyncCompatibilityTests =
         Assert.Equal("right", error.Message)
         Assert.True finished.Value
 
+    let rec private leftNested leaf depth : Async2<int> = async2 {
+        if depth = 0 then
+            return! leaf
+        else
+            let! a = leftNested leaf (depth - 1)
+            and! b = async2 { return 1 }
+            return a + b
+    }
+
+    let rec private rightNested leaf depth : Async2<int> = async2 {
+        if depth = 0 then
+            return! leaf
+        else
+            let! a = async2 { return 1 }
+            and! b = rightNested leaf (depth - 1)
+            return a + b
+    }
+
+    [<Theory>]
+    [<InlineData(true)>]
+    [<InlineData(false)>]
+    let ``Deep recursion through an operand of and! does not overflow the stack`` (left: bool) =
+        let nested = if left then leftNested else rightNested
+        Assert.Equal(100_000, Async2.RunSynchronously(nested (async2 { return 0 }) 100_000))
+
+    [<Fact>]
+    let ``Cancellation of deeply nested and! does not overflow the stack`` () =
+        use cts = new CancellationTokenSource()
+        let reached = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        let leaf = async2 {
+            let! ct = CurrentCancellationToken
+            reached.SetResult()
+            do! Task.Delay(Timeout.Infinite, ct)
+            return 0
+        }
+        // The start has room for the nested operands. The thread that cancels has a small stack.
+        let task = Async2.StartAsTask(leftNested leaf 2_000, cancellationToken = cts.Token)
+        reached.Task.Wait()
+        let canceller = Thread((fun () -> cts.Cancel()), 256 * 1024)
+        canceller.Start()
+        canceller.Join()
+        Assert.ThrowsAny<OperationCanceledException>(fun () -> task.GetAwaiter().GetResult() |> ignore) |> ignore
+
+    [<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+    let private throwInNamedFrame () : int = invalidOp "body"
+
+    /// The compiler lost this trace before the fix of dotnet/fsharp#20869.
+    [<Fact>]
+    let ``A failure keeps its stack trace through use of a resource whose DisposeAsync suspends`` () =
+        let resource =
+            { new IAsyncDisposable with
+                member _.DisposeAsync() = ValueTask(Task.Delay 1) }
+        let computation = async2 {
+            use _ = resource
+            return throwInNamedFrame ()
+        }
+        let error = Assert.Throws<InvalidOperationException>(fun () -> Async2.RunSynchronously computation |> ignore)
+        Assert.Contains(nameof throwInNamedFrame, error.StackTrace)
+
+    /// A builder member without the attribute lets a consumer compile without runtime async and get wrong values
+    /// (dotnet/fsharp#21001).
+    [<Fact>]
+    let ``Every builder member has NoDynamicInvocation`` () =
+        let isBuilder (t: Type) = t = typeof<Async2Builder> || (t.Name.StartsWith "Async2Builder" && t.Name.EndsWith "Extensions")
+        let members =
+            typeof<Async2Builder>.Assembly.GetTypes()
+            |> Array.filter isBuilder
+            |> Array.collect (fun t ->
+                t.GetMethods(
+                    Reflection.BindingFlags.Public
+                    ||| Reflection.BindingFlags.Instance
+                    ||| Reflection.BindingFlags.Static
+                    ||| Reflection.BindingFlags.DeclaredOnly
+                ))
+        Assert.True(members.Length > 30, $"Found only {members.Length} members")
+        Assert.Empty(
+            members
+            |> Array.filter (fun m -> isNull (Attribute.GetCustomAttribute(m, typeof<NoDynamicInvocationAttribute>)))
+            |> Array.map (fun m -> $"{m.DeclaringType.Name}.{m.Name}")
+        )
+
     [<Fact>]
     let ``and! rethrows the first failure of three operands`` () =
         let computation = async2 {

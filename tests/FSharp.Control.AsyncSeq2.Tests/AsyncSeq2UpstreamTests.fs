@@ -425,29 +425,29 @@ let ``AsyncSeq2.cache should work``() =
 
 [<Fact>]
 let ``AsyncSeq2.cache does not slow down late consumers``() =
+    // The original test measures time, so it fails on a busy machine. Here gates hold the lead consumer in its sixth
+    // item, so the follower can complete only if it reads the first five items from the cache.
+    let fiveCached = Tasks.TaskCompletionSource(Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+    let release = Tasks.TaskCompletionSource(Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+    let mutable produced = 0
     let src =
-        AsyncSeq2.initInfiniteAsync (fun _ -> Async2.Sleep 10)
+        AsyncSeq2.initInfiniteAsync (fun _ -> async2 {
+            if Interlocked.Increment &produced = 6 then
+                fiveCached.SetResult()
+                do! release.Task
+        })
         |> AsyncSeq2.cache
-    let consume initialDelay amount =
-        async2 {
-            do! Async2.Sleep (initialDelay:int)
-            let timing = System.Diagnostics.Stopwatch.StartNew()
-            let! _ =
-                src
-                |> AsyncSeq2.truncate amount
-                |> AsyncSeq2.length
-            return timing.Elapsed.TotalSeconds
-        }
-    let times =
-        Async2.Parallel [
-            // The first to start will take 10s to consume 10 items
-            consume 0 10
-            // The second should take no time to consume 5 items, starting 5s later, as the first five items have already been cached.
-            consume 50 5
-        ]
-        |> Async2.RunSynchronously
-    Assert.LessOrEqual(abs(times.[0] - 0.1), 0.1, "Sanity check: lead consumer should take ~100ms")
-    Assert.LessOrEqual(times.[1], 0.1, "Test purpose: follower should only read cached items")
+    let consume (amount: int) = src |> AsyncSeq2.truncate amount |> AsyncSeq2.length
+    let deadline = TimeSpan.FromSeconds 10.
+    let lead = Async2.StartAsTask(consume 10)
+    fiveCached.Task.WaitAsync(deadline).GetAwaiter().GetResult()
+    let follower = Async2.StartAsTask(consume 5)
+    let followed = follower.WaitAsync(deadline).GetAwaiter().GetResult()
+    Assert.False(lead.IsCompleted, "The lead consumer waits for its sixth item")
+    release.SetResult()
+    Assert.Equal(5, int followed)
+    Assert.Equal(10, int (lead.WaitAsync(deadline).GetAwaiter().GetResult()))
+    Assert.Equal(10, produced)
 
 [<Fact>]
 let ``AsyncSeq2.unfoldAsync``() =

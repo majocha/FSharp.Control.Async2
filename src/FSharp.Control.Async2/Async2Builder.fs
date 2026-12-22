@@ -428,6 +428,17 @@ module internal Async2Start =
 
         Trampoline.runSynchronousPart start (fun () -> invoke start invocation)
 
+    /// Starts with a new start state, like `startIsolated`, for a frame of another start that awaits it. On a low stack
+    /// the computation starts on a thread pool thread, which has an empty stack. The trampoline of the other start is
+    /// not reachable here, so a synchronous computation can then complete on another thread. Where the thread pool
+    /// could leave the resumption of the caller to a blocked context (see `Trampoline.canBounceToThreadPool`), it runs
+    /// inline even on a low stack.
+    let startAwaited (invocation: Async2Invocation<'T>) cancellationToken =
+        if Trampoline.hasStackRoom () || not (Trampoline.canBounceToThreadPool ()) then
+            startIsolated invocation cancellationToken
+        else
+            Task.Run<'T>(fun () -> startIsolated invocation cancellationToken)
+
     /// A start nested in another one, which awaits it. It runs inline when the stack has room. On a low stack it
     /// bounces: to the trampoline during the synchronous part of its start, which keeps it on the calling thread, and
     /// to the thread pool after the start suspended, when the computation already left the calling thread or no
@@ -470,15 +481,16 @@ module Async2BuilderSources =
     type MergeScope private () =
         inherit CancellationTokenSource()
 
-        static let cancelScope = Action<obj>(fun scope -> (scope :?> MergeScope).Cancel())
+        static let cancelScope = Action<obj>(fun scope -> (scope :?> MergeScope).CancelFromParent())
 
         let mutable registration = Unchecked.defaultof<CancellationTokenRegistration>
 
         /// 1 after an operand claimed the first failure.
         let mutable failureClaimed = 0
 
-        /// The parties that release the scope: the merge and, while the left operand is pending, its watcher. The
-        /// last one disposes the scope, so no party cancels a disposed scope.
+        /// The parties that release the scope: the merge, the watcher while the left operand is pending, and a
+        /// cancellation that continues on the thread pool. The last one disposes the scope, so no party cancels a
+        /// disposed scope.
         let mutable owners = 1
 
         static member Create(parent: CancellationToken) =
@@ -492,6 +504,36 @@ module Async2BuilderSources =
 
         member private this.Link(parent: CancellationToken) =
             registration <- parent.UnsafeRegister(cancelScope, this)
+
+        /// Adds an owner, unless the last one already released the scope.
+        member private this.TryAddOwner() =
+            let current = Volatile.Read &owners
+
+            if current = 0 then false
+            elif Interlocked.CompareExchange(&owners, current + 1, current) = current then true
+            else this.TryAddOwner()
+
+        /// Cancels the scope when its parent is cancelled. In a chain of nested `and!`, each scope is the parent of the
+        /// next one, so the cancellation goes one call deeper at each level. On a low stack it continues on the thread
+        /// pool.
+        member private this.CancelFromParent() =
+            if Trampoline.hasStackRoom () then
+                this.Cancel()
+            elif this.TryAddOwner() then
+                ThreadPool.UnsafeQueueUserWorkItem(
+                    (fun (scope: MergeScope) ->
+                        try
+                            scope.Cancel()
+                        with _ ->
+                            // A cancellation callback threw. No caller can receive the exception here, and it would
+                            // end the process.
+                            ()
+
+                        scope.Release()),
+                    this,
+                    false
+                )
+                |> ignore
 
         /// Reports that an operand failed. The first failure is the failure of the `and!`: it cancels the scope, and
         /// only that call returns true.
@@ -514,7 +556,8 @@ module Async2BuilderSources =
             if task.IsCompleted then
                 this.LeftCompleted task
             else
-                owners <- 2
+                // The parent can cancel the scope on another thread at the same time.
+                Interlocked.Increment &owners |> ignore
 
                 task
                     .GetAwaiter()
@@ -542,8 +585,6 @@ module Async2BuilderSources =
     ///   the `and!` continues after it, and then it rethrows the first failure.
     /// - When `left` fails before `right` starts, `right` still runs, with a cancelled token. A cold computation stops
     ///   at its first check. A hot task already runs, so the merge has to wait for it.
-    ///
-    /// No handler suspends: a suspension in a handler loses the stack trace on rethrow (dotnet/fsharp#20869).
     let inline merge ([<InlineIfLambda>] left: Source<'A>) ([<InlineIfLambda>] right: Source<'B>) =
         Source(fun ct ->
             let scope = MergeScope.Create ct
@@ -595,6 +636,13 @@ type Async2<'T> (invocation: Async2Invocation<'T>) =
     member _.StartIsolated ct =
         Async2Start.startIsolated invocation ct
 
+    /// Builder plumbing: starts this computation as a start of its own, for builder code that awaits it but cannot nest
+    /// it in its own start: an operand of `and!`, which has another token, or a builder without starts.
+    [<EditorBrowsable(EditorBrowsableState.Never)>]
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    member _.StartAwaited ct =
+        Async2Start.startAwaited invocation ct
+
     /// Builder plumbing: starts this computation nested in `start`.
     [<EditorBrowsable(EditorBrowsableState.Never)>]
     [<MethodImpl(MethodImplOptions.NoInlining)>]
@@ -611,7 +659,7 @@ module Async2BuilderHelpers =
         cancellationToken.ThrowIfCancellationRequested()
 
     let inline ofAsync2 (computation: Async2<'T>) =
-        Source(fun ct -> computation.StartIsolated ct |> ExceptionCache.awaitOutside)
+        Source(fun ct -> computation.StartAwaited ct |> ExceptionCache.awaitOutside)
 
     /// Starts `computation` nested in the start of the frame with context `ctx`, and waits for its result.
     ///
@@ -623,6 +671,9 @@ module Async2BuilderHelpers =
 
 open Async2BuilderHelpers
 
+// Each builder member is `NoDynamicInvocation`. A consumer has to inline them all, so that the compiler makes a
+// runtime-async method. A consumer that does not use `LangVersion` `preview` otherwise compiles without an error, calls
+// the compiled members outside a runtime-async method, and gets wrong values (dotnet/fsharp#21001).
 type Async2Builder() =
 
     // The code type of the builder is `Async2Context -> 'T`: the context of the frame is passed along as state to
@@ -634,21 +685,25 @@ type Async2Builder() =
     // statement before the lambda of `ctx`. Then the closures stay, and each `let mutable` that they capture becomes a
     // ref cell. A loop then allocates on each iteration. With two applications, the optimizer reduces
     // `generator ()` first. Then it finds the lambda at the end of the result and reduces its application to `ctx`.
+    [<NoDynamicInvocation>]
     member inline _.Delay([<InlineIfLambda>] generator: unit -> Async2Code<'R, 'T>) : Async2Code<'R, 'T> =
         fun ctx ->
             check ctx.CancellationToken
             (generator ()) ctx
 
+    [<NoDynamicInvocation>]
     member inline _.Zero() : Async2Code<'R, unit> =
         fun ctx ->
             check ctx.CancellationToken
             ()
 
+    [<NoDynamicInvocation>]
     member inline _.Return(value: 'T) : Async2Code<'R, 'T> =
         fun ctx ->
             check ctx.CancellationToken
             value
 
+    [<NoDynamicInvocation>]
     member inline _.Combine([<InlineIfLambda>] first: Async2Code<'R, unit>, [<InlineIfLambda>] second: Async2Code<'R, 'T>)
         : Async2Code<'R, 'T> =
         // `first` is not always a lambda: an `if` or a `match` gives a different code in each branch. The optimizer
@@ -660,6 +715,7 @@ type Async2Builder() =
             check ctx.CancellationToken
             second ctx
 
+    [<NoDynamicInvocation>]
     member inline _.TryWith ([<InlineIfLambda>] body, [<InlineIfLambda>] handler) : Async2Code<'R, 'T> =
         fun ctx ->
             check ctx.CancellationToken
@@ -675,6 +731,7 @@ type Async2Builder() =
                 ExceptionCache.handled ctx.Start
                 result
 
+    [<NoDynamicInvocation>]
     member inline _.TryFinally ([<InlineIfLambda>] body, [<InlineIfLambda>] compensation) : Async2Code<'R, 'T> =
         fun ctx ->
             try
@@ -683,6 +740,7 @@ type Async2Builder() =
             finally
                 compensation ()
 
+    [<NoDynamicInvocation>]
     member inline _.Using(resource: 'T :> IDisposable | null, [<InlineIfLambda>] body) : Async2Code<'R, 'U> =
         fun ctx ->
             try
@@ -691,6 +749,7 @@ type Async2Builder() =
             finally
                 if not (isNull (box resource)) then resource.Dispose()
 
+    [<NoDynamicInvocation>]
     member inline _.While([<InlineIfLambda>] guard: unit -> bool, [<InlineIfLambda>] body) : Async2Code<'R, unit> =
         fun ctx ->
             while guard () do
@@ -698,6 +757,7 @@ type Async2Builder() =
                 body ctx
             check ctx.CancellationToken
 
+    [<NoDynamicInvocation>]
     member inline _.For(sequence: seq<'T>, [<InlineIfLambda>] body) : Async2Code<'R, unit> =
         fun ctx ->
             for item in sequence do
@@ -705,28 +765,36 @@ type Async2Builder() =
                 (body item) ctx
             check ctx.CancellationToken
 
+    [<NoDynamicInvocation>]
     member inline _.Bind([<InlineIfLambda>] source: Source<'T>, [<InlineIfLambda>] continuation) : Async2Code<'R, 'U> =
         fun ctx ->
             check ctx.CancellationToken
             (continuation (source.Invoke ctx.CancellationToken)) ctx
 
+    [<NoDynamicInvocation>]
     member inline _.ReturnFrom([<InlineIfLambda>] source: Source<'T>) : Async2Code<'R, 'T> =
         fun ctx -> source.Invoke ctx.CancellationToken
 
+    [<NoDynamicInvocation>]
     member inline _.ReturnFromFinal([<InlineIfLambda>] source: Source<'T>) : Async2Code<'R, 'T> =
         fun ctx -> source.Invoke ctx.CancellationToken
 
+    [<NoDynamicInvocation>]
     member inline _.MergeSources([<InlineIfLambda>] left: Source<'A>, [<InlineIfLambda>] right: Source<'B>) =
         merge left right
 
+    [<NoDynamicInvocation>]
     member inline _.Run([<InlineIfLambda>] code: Async2Code<'R, 'R>) : Async2<'R> =
         Async2(fun ctx -> __runtimeAsyncReturn(code ctx))
 
+    [<NoDynamicInvocation>]
     member inline _.Source(computation: Async2<'T>) = computation
 
+    [<NoDynamicInvocation>]
     member inline _.ReturnFrom(computation: Async2<'R>) : Async2Code<'R, 'R> =
         fun ctx -> awaitNested ctx computation
 
+    [<NoDynamicInvocation>]
     member inline _.ReturnFromFinal(computation: Async2<'R>) : Async2Code<'R, 'R> =
         fun ctx ->
             match ctx.Chain with
@@ -738,23 +806,28 @@ type Async2Builder() =
                 // Start a chain that runs the callee, then each computation it hands over in turn.
                 TailChain.run ctx.Start computation.Invocation |> ExceptionCache.await ctx.Start
 
+    [<NoDynamicInvocation>]
     member inline _.Bind(computation: Async2<'T>, [<InlineIfLambda>] continuation) : Async2Code<'R, 'U> =
         fun ctx ->
             check ctx.CancellationToken
             (continuation (awaitNested ctx computation)) ctx
 
+    [<NoDynamicInvocation>]
     member inline _.MergeSources(left: Async2<'A>, [<InlineIfLambda>] right: Source<'B>) =
         merge (ofAsync2 left) right
 
+    [<NoDynamicInvocation>]
     member inline _.MergeSources([<InlineIfLambda>] left: Source<'A>, right: Async2<'B>) =
         merge left (ofAsync2 right)
 
+    [<NoDynamicInvocation>]
     member inline _.MergeSources(left: Async2<'A>, right: Async2<'B>) =
         merge (ofAsync2 left) (ofAsync2 right)
 
 [<AutoOpen>]
 module Async2BuilderAsyncDisposableExtensions =
     type Async2Builder with
+        [<NoDynamicInvocation>]
         member inline _.Using(resource: 'T :> IAsyncDisposable | null, [<InlineIfLambda>] body) : Async2Code<'R, 'U> =
             fun ctx ->
                 try
@@ -764,6 +837,7 @@ module Async2BuilderAsyncDisposableExtensions =
                     if not (isNull (box resource)) then
                         resource.DisposeAsync() |> AsyncHelpers.Await
 
+        [<NoDynamicInvocation>]
         member inline this.For(sequence: IAsyncEnumerable<'T>, [<InlineIfLambda>] body) : Async2Code<'R, unit> =
             fun ctx ->
                 this.Using
@@ -779,11 +853,14 @@ module Async2BuilderAsyncDisposableExtensions =
 [<AutoOpen>]
 module Async2BuilderAwaitableExtensions =
     type Async2Builder with
+        [<NoDynamicInvocation>]
         member inline _.Source(awaitable) = ofAwaitable awaitable
 
+        [<NoDynamicInvocation>]
         member inline _.Source([<InlineIfLambda>] coldAwaitable) =
             ofAwaitable (coldAwaitable ())
 
+        [<NoDynamicInvocation>]
         member inline _.Source([<InlineIfLambda>] cancellableAwaitable) =
             ofCancellableAwaitable cancellableAwaitable
 
@@ -792,18 +869,26 @@ module Async2BuilderSourceExtensions =
     type Async2Builder with
 
         // Accepted sources for For
+        [<NoDynamicInvocation>]
         member inline _.Source(sequence: 'T seq) = sequence
+        [<NoDynamicInvocation>]
         member inline _.Source(sequence: IAsyncEnumerable<'T>) = sequence
 
         // Canonical runtime async Bind sources
+        [<NoDynamicInvocation>]
         member inline _.Source(task: Task<'T>) = Source(fun _ -> task |> AsyncHelpers.Await)
+        [<NoDynamicInvocation>]
         member inline _.Source(task: Task) = Source(fun _ -> task |> AsyncHelpers.Await)
+        [<NoDynamicInvocation>]
         member inline _.Source(task: ValueTask<'T>) = Source(fun _ -> task |> AsyncHelpers.Await)
+        [<NoDynamicInvocation>]
         member inline _.Source(task: ValueTask) = Source(fun _ -> task |> AsyncHelpers.Await)
 
+        [<NoDynamicInvocation>]
         member inline _.Source(_: CurrentCancellationToken) = Source(fun ct -> ct)
 
         // Cold start sources
+        [<NoDynamicInvocation>]
         member inline _.Source(computation: Async<'T>) =
             Source(fun ct -> Async.StartImmediateAsTask(computation, ct) |> AsyncHelpers.Await)
 

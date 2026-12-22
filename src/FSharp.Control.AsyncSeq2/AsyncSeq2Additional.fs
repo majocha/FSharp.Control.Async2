@@ -353,14 +353,18 @@ module AsyncSeq2AdditionalOperations =
             let mutable finished = false
             let mutable failure: exn option = None
 
-            let item index = Async2.StartTaskImmediate(fun (ct: CancellationToken) -> runtimeTask {
+            let tryCached index =
+                lock values (fun () -> if index < values.Count then Some values[index] else None)
+
+            // The gate admits one consumer at a time to the source.
+            let pull index (ct: CancellationToken) = runtimeTask {
                 do! gate.WaitAsync(ct)
                 try
-                    match failure with
-                    | _ when index < values.Count -> return Some values[index]
-                    | Some error -> return raise error
-                    | None when finished -> return None
-                    | None ->
+                    match tryCached index, failure with
+                    | Some value, _ -> return Some value
+                    | None, Some error -> return raise error
+                    | None, None when finished -> return None
+                    | None, None ->
                         let current =
                             match enumerator with
                             | Some value -> value
@@ -373,7 +377,7 @@ module AsyncSeq2AdditionalOperations =
                             let! next = current.MoveNextAsync()
                             if next then
                                 let value = current.Current
-                                values.Add value
+                                lock values (fun () -> values.Add value)
                                 return Some value
                             else
                                 finished <- true
@@ -389,6 +393,14 @@ module AsyncSeq2AdditionalOperations =
                             return raise error
                 finally
                     gate.Release() |> ignore
+            }
+
+            // A cached item is read without the gate: the consumer that holds it can wait for the source for a long time.
+            let item index = Async2.StartTaskImmediate(fun (ct: CancellationToken) -> runtimeTask {
+                ct.ThrowIfCancellationRequested()
+                match tryCached index with
+                | Some value -> return Some value
+                | None -> return! pull index ct
             })
 
             asyncSeq2 {

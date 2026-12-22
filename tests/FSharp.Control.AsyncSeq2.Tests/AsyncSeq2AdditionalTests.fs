@@ -11,6 +11,31 @@ open Xunit
 let private run computation = Async2.RunSynchronouslyImmediate computation
 let private drain source = AsyncSeq2.toArray source |> run
 
+/// See the test of the same name for `async2`.
+[<Fact>]
+let ``Every builder member has NoDynamicInvocation`` () =
+    let isBuilder (t: Type) =
+        (t.IsSealed && t.IsAbstract && t.Name.Contains "Builder" && t.Name.Contains "Extensions")
+        || t.Name = "AsyncSeq2Builder"
+        || (t.Namespace = "Microsoft.FSharp.Control.AsyncSeq2Implementation" && t.Name.EndsWith "Builder" && not (t.IsSealed && t.IsAbstract))
+        || (t.IsNested && t.Name.EndsWith "Builder")
+    let members =
+        typeof<AsyncSeq2Builder>.Assembly.GetTypes()
+        |> Array.filter isBuilder
+        |> Array.collect (fun t ->
+            t.GetMethods(
+                Reflection.BindingFlags.Public
+                ||| Reflection.BindingFlags.Instance
+                ||| Reflection.BindingFlags.Static
+                ||| Reflection.BindingFlags.DeclaredOnly
+            ))
+    Assert.True(members.Length > 50, $"Found only {members.Length} members")
+    Assert.Empty(
+        members
+        |> Array.filter (fun m -> isNull (Attribute.GetCustomAttribute(m, typeof<NoDynamicInvocationAttribute>)))
+        |> Array.map (fun m -> $"{m.DeclaringType.Name}.{m.Name}")
+    )
+
 [<Fact>]
 let ``cycle repeats values but stays empty for an empty source`` () =
     let values = AsyncSeq2.cycle (AsyncSeq2.ofSeq [ 1; 2 ]) |> AsyncSeq2.take 5

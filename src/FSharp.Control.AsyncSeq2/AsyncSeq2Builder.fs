@@ -241,28 +241,38 @@ and [<Sealed>] internal AsyncSeq2Enumerator<'T>(root: IAsyncEnumerator<AsyncSeq2
             | _ -> ValueTask()
 
 /// Builds a cold asynchronous sequence whose bindings share the enumerator's cancellation token.
+// Each builder member is `NoDynamicInvocation`, for the reason given at `Async2Builder`.
 type AsyncSeq2Builder() =
 
+    [<NoDynamicInvocation>]
     member inline _.Zero() : seq<AsyncSeq2Step<'T>> = Seq.empty
 
+    [<NoDynamicInvocation>]
     member inline _.Yield(value) = Seq.singleton (Value value)
 
+    [<NoDynamicInvocation>]
     member inline _.Delay([<InlineIfLambda>] body: unit -> seq<AsyncSeq2Step<'T>>) = body
 
+    [<NoDynamicInvocation>]
     member inline _.Combine(first, [<InlineIfLambda>] rest) = Seq.append first (Seq.delay rest)
 
+    [<NoDynamicInvocation>]
     member inline _.For(source: seq<'U>, [<InlineIfLambda>] body: 'U -> seq<AsyncSeq2Step<'T>>) =
         Seq.collect body source
 
+    [<NoDynamicInvocation>]
     member inline _.While([<InlineIfLambda>] guard, [<InlineIfLambda>] body) =
         RuntimeHelpers.EnumerateWhile guard (Seq.delay body)
 
+    [<NoDynamicInvocation>]
     member inline _.TryFinally([<InlineIfLambda>] body, [<InlineIfLambda>] compensation) =
         RuntimeHelpers.EnumerateThenFinally (Seq.delay body) compensation
 
+    [<NoDynamicInvocation>]
     member inline _.TryWith([<InlineIfLambda>] body, [<InlineIfLambda>] handler) =
         RuntimeHelpers.EnumerateTryWith (Seq.delay body) (fun _ -> 1) handler
 
+    [<NoDynamicInvocation>]
     member inline _.Using(resource: 'R, [<InlineIfLambda>] body: 'R -> seq<'T>) =
         RuntimeHelpers.EnumerateThenFinally (Seq.delay (fun () -> body resource)) (fun () ->
             match box resource with
@@ -270,6 +280,7 @@ type AsyncSeq2Builder() =
             | :? IDisposable as disposable -> disposable.Dispose()
             | _ -> ())
 
+    [<NoDynamicInvocation>]
     member inline _.For(source: IAsyncEnumerable<'U>, [<InlineIfLambda>] body: 'U -> seq<'T>) =
         Seq.delay (fun () ->
             let enumerator =
@@ -281,11 +292,14 @@ type AsyncSeq2Builder() =
                     (Seq.delay (fun () -> body enumerator.Current)))
                 (fun () -> AsyncHelpers.Await(enumerator.DisposeAsync())))
 
+    [<NoDynamicInvocation>]
     member inline this.YieldFrom(source: seq<'T>) =
         this.For(source, fun value -> this.Yield value)
 
+    [<NoDynamicInvocation>]
     member inline this.YieldFromFinal(source: seq<'T>) = this.YieldFrom source
 
+    [<NoDynamicInvocation>]
     member inline _.YieldFrom(source: IAsyncEnumerable<'T>) =
         Seq.delay (fun () ->
             let frame = AsyncSeq2Frame<'T>(source)
@@ -296,8 +310,10 @@ type AsyncSeq2Builder() =
                     frame.ThrowIfFailed()
                     Seq.empty)))
 
+    [<NoDynamicInvocation>]
     member inline _.YieldFromFinal(source: IAsyncEnumerable<'T>) = Seq.singleton (TailSource source)
 
+    [<NoDynamicInvocation>]
     member inline _.Bind
         (
             [<InlineIfLambda>] source: Async2BuilderSources.Source<'U>,
@@ -306,6 +322,7 @@ type AsyncSeq2Builder() =
         let ct = __runtimeAsyncSequenceCancellationToken ()
         continuation (source.Invoke ct)
 
+    [<NoDynamicInvocation>]
     member inline _.Run([<InlineIfLambda>] recipe: unit -> seq<AsyncSeq2Step<'T>>) : IAsyncEnumerable<'T> =
         __runtimeAsyncSequence recipe |> AsyncSeq2Core<'T>.Create :> _
 
@@ -313,56 +330,73 @@ type AsyncSeq2Builder() =
 module AsyncSeq2BuilderSourceExtensionsLowPriority =
     type AsyncSeq2Builder with
 
+        [<NoDynamicInvocation>]
         member inline _.Source(awaitable) =
             Async2BuilderSources.ofAwaitable awaitable
 
+        [<NoDynamicInvocation>]
         member inline _.Source([<InlineIfLambda>] coldAwaitable) =
             Async2BuilderSources.ofAwaitable (coldAwaitable ())
 
+        [<NoDynamicInvocation>]
         member inline _.Source([<InlineIfLambda>] cancellableAwaitable) =
             Async2BuilderSources.ofCancellableAwaitable cancellableAwaitable
 
 [<AutoOpen>]
 module AsyncSeq2BuilderSourceExtensionsMediumPriority =
     type AsyncSeq2Builder with
+        [<NoDynamicInvocation>]
         member inline _.Source(task: #Task<_>) =
             Async2BuilderSources.ofAwaitable task
 
+        [<NoDynamicInvocation>]
         member inline _.Source(computation: Async2<'T>) = Async2BuilderHelpers.ofAsync2 computation
 
+        [<NoDynamicInvocation>]
         member inline _.Source(computation: Async<'T>) =
             Async2BuilderSources.Source(fun ct -> Async.StartImmediateAsTask(computation, ct) |> AsyncHelpers.Await)
 
+        [<NoDynamicInvocation>]
         member inline _.Source(_: CurrentCancellationToken) = Async2BuilderSources.Source(fun ct -> ct)
 
+        [<NoDynamicInvocation>]
         member inline _.Source(source: seq<'T>) = source
+        [<NoDynamicInvocation>]
         member inline _.Source(source: IAsyncEnumerable<'T>) = source
 
 [<AutoOpen>]
 module AsyncSeq2BuilderSourceExtensionsHighPriority =
     type AsyncSeq2Builder with
 
+        [<NoDynamicInvocation>]
         member inline _.Source(task: Task<'T>) =
             Async2BuilderSources.Source(fun _ct -> AsyncHelpers.Await task)
 
+        [<NoDynamicInvocation>]
         member inline _.Source(task: Task) =
             Async2BuilderSources.Source(fun _ct -> AsyncHelpers.Await task)
 
+        [<NoDynamicInvocation>]
         member inline _.Source(task: ValueTask<'T>) =
             Async2BuilderSources.Source(fun _ct -> AsyncHelpers.Await task)
 
+        [<NoDynamicInvocation>]
         member inline _.Source(task: ValueTask) =
             Async2BuilderSources.Source(fun _ct -> AsyncHelpers.Await task)
 
+        [<NoDynamicInvocation>]
         member inline _.Source([<InlineIfLambda>] createTask: CancellationToken -> Task<'T>) =
             Async2BuilderSources.Source(fun ct -> AsyncHelpers.Await(createTask ct))
 
+        [<NoDynamicInvocation>]
         member inline _.Source([<InlineIfLambda>] createTask: CancellationToken -> Task) =
             Async2BuilderSources.Source(fun ct -> AsyncHelpers.Await(createTask ct))
 
+        [<NoDynamicInvocation>]
         member inline _.Source([<InlineIfLambda>] createTask: CancellationToken -> ValueTask<'T>) =
             Async2BuilderSources.Source(fun ct -> AsyncHelpers.Await(createTask ct))
 
+        [<NoDynamicInvocation>]
         member inline _.Source([<InlineIfLambda>] createTask: CancellationToken -> ValueTask) =
             Async2BuilderSources.Source(fun ct -> AsyncHelpers.Await(createTask ct))
 
