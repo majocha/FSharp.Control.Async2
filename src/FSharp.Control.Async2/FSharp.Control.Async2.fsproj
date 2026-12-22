@@ -3,6 +3,10 @@
     <TargetFramework>net11.0</TargetFramework>
     <LangVersion>preview</LangVersion>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- A nested start passes its context, a struct of two words, by reference. The JIT cannot make a fast tail call with
+         such an argument, and its helper makes each nested start several times as slow. No code here depends on tail
+         calls: the trampoline and the tail-call chains keep the stack shallow. -->
+    <Tailcalls>false</Tailcalls>
     <AssemblyName>FSharp.Control.Async2</AssemblyName>
     <RootNamespace>Microsoft.FSharp.Control</RootNamespace>
   </PropertyGroup>

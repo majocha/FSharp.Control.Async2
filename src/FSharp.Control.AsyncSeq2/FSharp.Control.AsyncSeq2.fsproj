@@ -3,6 +3,8 @@
     <TargetFramework>net11.0</TargetFramework>
     <LangVersion>preview</LangVersion>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- For the reason given in FSharp.Control.Async2.fsproj. -->
+    <Tailcalls>false</Tailcalls>
     <AssemblyName>FSharp.Control.AsyncSeq2</AssemblyName>
     <RootNamespace>Microsoft.FSharp.Control</RootNamespace>
   </PropertyGroup>
