@@ -46,6 +46,12 @@ module AwaitableHelpers =
 
 open AwaitableHelpers
 
+/// Builder plumbing: receives the failure that leaves a source, with the trace of its throw, so the frames that the
+/// failure reaches next rethrow it with that trace. See `ExceptionCache`.
+[<EditorBrowsable(EditorBrowsableState.Never)>]
+type IFailureSink =
+    abstract Report: failure: ExceptionDispatchInfo -> unit
+
 /// The state of one start from user code, shared by every start nested in it. Its frames can run on any thread, so
 /// they carry it in their context.
 [<NoEquality; NoComparison; EditorBrowsable(EditorBrowsableState.Never)>]
@@ -68,6 +74,17 @@ type Async2Start =
             /// trampoline thread touches it.
             mutable TrampolineQueue: Queue<Action> option
         }
+
+    static member Create cancellationToken : Async2Start =
+        {
+            CancellationToken = cancellationToken
+            Failure = None
+            TrampolineThread = 0
+            TrampolineQueue = None
+        }
+
+    interface IFailureSink with
+        member this.Report failure = this.Failure <- Some failure
 
 type Async2Invocation<'R> = Async2Context<'R> -> Task<'R>
 
@@ -255,10 +272,24 @@ module ExceptionCache =
         failure.Throw()
         Unchecked.defaultof<_>
 
-    /// Rethrows `error` outside builder code, where no start tracks the failure.
-    let rethrowOutside (error: exn) : 'T =
-        ExceptionDispatchInfo.Throw error
+    /// The failure to rethrow for `error`: `cached` when it holds the same object, else a new capture.
+    let failureOf (cached: ExceptionDispatchInfo option) (error: exn) =
+        match cached with
+        | Some failure when obj.ReferenceEquals(failure.SourceException, error) -> failure
+        | _ -> ExceptionDispatchInfo.Capture error
+
+    /// Reports `failure` to `sink`, if there is one, and rethrows it with the trace of its throw.
+    let rethrowTo (sink: IFailureSink | null) (failure: ExceptionDispatchInfo) : 'T =
+        match sink with
+        | null -> ()
+        | sink -> sink.Report failure
+
+        failure.Throw()
         Unchecked.defaultof<_>
+
+    /// Rethrows `error`, the failure of the whole start `child`, in a frame that does not belong to `child`.
+    let rethrowFrom (child: Async2Start) (sink: IFailureSink | null) (error: exn) : 'T =
+        failureOf child.Failure error |> rethrowTo sink
 
     /// For a failure that a user handler handled. A later throw of the same object is then a new throw.
     let handled (start: Async2Start) = start.Failure <- None
@@ -291,8 +322,9 @@ module ExceptionCache =
 
         awaitWith (fun error -> rethrow start error) task
 
-    /// Awaits `task` outside builder code.
-    let inline awaitOutside (task: Task<'T>) = awaitWith rethrowOutside task
+    /// Awaits `task`, the task of the whole start `child`, in a frame that does not belong to `child`.
+    let inline awaitStart (child: Async2Start) (sink: IFailureSink | null) (task: Task<'T>) =
+        awaitWith (fun error -> rethrowFrom child sink error) task
 
 module internal ExecutionContext =
     /// Makes `context` the execution context of this thread. When it is already current, nothing is restored.
@@ -415,29 +447,25 @@ module internal Async2Start =
     let private bounceToThreadPool (start: Async2Start) (invocation: Async2Invocation<'T>) =
         Task.Run<'T>(fun () -> invoke start invocation)
 
-    /// Starts with a new start state and runs its synchronous part on this thread with a trampoline below it, so the
-    /// caller observes all synchronous progress.
-    let startIsolated (invocation: Async2Invocation<'T>) cancellationToken =
-        let start =
-            {
-                CancellationToken = cancellationToken
-                Failure = None
-                TrampolineThread = 0
-                TrampolineQueue = None
-            }
-
+    /// Runs `invocation` as the first frame of the new `start`, and its synchronous part on this thread with a
+    /// trampoline below it, so the caller observes all synchronous progress.
+    let private run (start: Async2Start) (invocation: Async2Invocation<'T>) =
         Trampoline.runSynchronousPart start (fun () -> invoke start invocation)
 
-    /// Starts with a new start state, like `startIsolated`, for a frame of another start that awaits it. On a low stack
-    /// the computation starts on a thread pool thread, which has an empty stack. The trampoline of the other start is
+    /// Starts with a new start state.
+    let startIsolated (invocation: Async2Invocation<'T>) cancellationToken =
+        run (Async2Start.Create cancellationToken) invocation
+
+    /// Runs the new `start`, like `startIsolated`, for a frame of another start that awaits it. On a low stack the
+    /// computation starts on a thread pool thread, which has an empty stack. The trampoline of the other start is
     /// not reachable here, so a synchronous computation can then complete on another thread. Where the thread pool
     /// could leave the resumption of the caller to a blocked context (see `Trampoline.canBounceToThreadPool`), it runs
     /// inline even on a low stack.
-    let startAwaited (invocation: Async2Invocation<'T>) cancellationToken =
+    let startAwaited (start: Async2Start) (invocation: Async2Invocation<'T>) =
         if Trampoline.hasStackRoom () || not (Trampoline.canBounceToThreadPool ()) then
-            startIsolated invocation cancellationToken
+            run start invocation
         else
-            Task.Run<'T>(fun () -> startIsolated invocation cancellationToken)
+            Task.Run<'T>(fun () -> run start invocation)
 
     /// A start nested in another one, which awaits it. It runs inline when the stack has room. On a low stack it
     /// bounces: to the trampoline during the synchronous part of its start, which keeps it on the calling thread, and
@@ -464,7 +492,24 @@ type CurrentCancellationToken = CurrentCancellationToken
 
 module Async2BuilderSources =
 
-    type Source<'T> = delegate of CancellationToken -> 'T
+    /// What a source gets from the code that runs it.
+    [<Struct; NoEquality; NoComparison; EditorBrowsable(EditorBrowsableState.Never)>]
+    type SourceContext =
+        {
+            CancellationToken: CancellationToken
+
+            /// Receives the cached failure of the source, or null where nothing caches failures.
+            Failures: IFailureSink | null
+        }
+
+        /// For builders that do not cache failures.
+        static member inline OfToken cancellationToken : SourceContext =
+            {
+                CancellationToken = cancellationToken
+                Failures = null
+            }
+
+    type Source<'T> = delegate of SourceContext -> 'T
 
     /// The awaiter is taken at once, so a hot awaitable keeps running while the sources merged with it start.
     let inline ofAwaitable awaitable =
@@ -472,7 +517,7 @@ module Async2BuilderSources =
         Source(fun _ -> Awaiter.await awaiter)
 
     let inline ofCancellableAwaitable cancellableAwaitable =
-        Source(fun ct -> cancellableAwaitable ct |> Awaitable.getAwaiter |> Awaiter.await)
+        Source(fun context -> cancellableAwaitable context.CancellationToken |> Awaitable.getAwaiter |> Awaiter.await)
 
     /// Builder plumbing: the cancellation scope of one `and!`. Both operands run with its token, as the computations of
     /// `Async.Parallel` do. The first operand that fails cancels the scope, and with it the other operand. The scope
@@ -492,6 +537,10 @@ module Async2BuilderSources =
         /// cancellation that continues on the thread pool. The last one disposes the scope, so no party cancels a
         /// disposed scope.
         let mutable owners = 1
+
+        /// The cached failures that the operands reported. Each operand reports at most once, before it completes.
+        let mutable firstReport: ExceptionDispatchInfo option = None
+        let mutable secondReport: ExceptionDispatchInfo option = None
 
         static member Create(parent: CancellationToken) =
             let scope = new MergeScope()
@@ -565,6 +614,20 @@ module Async2BuilderSources =
                         this.LeftCompleted task
                         this.Release())
 
+        /// The failure to rethrow for `error`, the failure of an operand that completed.
+        member _.FailureOf(error: exn) =
+            match firstReport with
+            | Some failure when obj.ReferenceEquals(failure.SourceException, error) -> failure
+            | _ -> ExceptionCache.failureOf secondReport error
+
+        interface IFailureSink with
+            member _.Report failure =
+                let report = Some failure
+
+                // The operands can fail at the same time, on two threads.
+                if Interlocked.CompareExchange(&firstReport, report, None).IsSome then
+                    secondReport <- report
+
         member private this.LeftCompleted(task: Task) =
             if not task.IsCompletedSuccessfully then
                 this.TryFail() |> ignore
@@ -585,13 +648,22 @@ module Async2BuilderSources =
     ///   the `and!` continues after it, and then it rethrows the first failure.
     /// - When `left` fails before `right` starts, `right` still runs, with a cancelled token. A cold computation stops
     ///   at its first check. A hot task already runs, so the merge has to wait for it.
+    ///
+    /// The operands run in starts of their own, so each has its own `ExceptionCache`. The scope collects their cached
+    /// failures, and the merge reports the one that it rethrows. Otherwise the trace would grow at each level of nested
+    /// `and!`.
     let inline merge ([<InlineIfLambda>] left: Source<'A>) ([<InlineIfLambda>] right: Source<'B>) =
-        Source(fun ct ->
-            let scope = MergeScope.Create ct
+        Source(fun context ->
+            let scope = MergeScope.Create context.CancellationToken
 
             try
-                let token = scope.Token
-                let leftTask = __runtimeAsyncReturn (left.Invoke token)
+                let operandContext =
+                    {
+                        CancellationToken = scope.Token
+                        Failures = scope
+                    }
+
+                let leftTask = __runtimeAsyncReturn (left.Invoke operandContext)
 
                 scope.WatchLeft leftTask
 
@@ -599,11 +671,11 @@ module Async2BuilderSources =
 
                 let rightResult =
                     try
-                        right.Invoke token
+                        right.Invoke operandContext
                     with error ->
                         // A right failure that is not first follows the left failure, which the merge rethrows.
                         if scope.TryFail() then
-                            rightFailure <- ValueSome(ExceptionDispatchInfo.Capture error)
+                            rightFailure <- ValueSome(scope.FailureOf error)
 
                         Unchecked.defaultof<'B>
 
@@ -611,13 +683,18 @@ module Async2BuilderSources =
                     AsyncHelpers.UnsafeAwaitAwaiter(leftTask.GetAwaiter())
 
                 match rightFailure with
-                | ValueNone -> struct (AsyncHelpers.Await leftTask, rightResult)
+                | ValueNone ->
+                    let leftResult =
+                        leftTask
+                        |> ExceptionCache.awaitWith (fun error ->
+                            scope.FailureOf error |> ExceptionCache.rethrowTo context.Failures)
+
+                    struct (leftResult, rightResult)
                 | ValueSome failure ->
                     // Observe a left failure that the cancellation caused, so that it does not reach
                     // TaskScheduler.UnobservedTaskException.
                     leftTask.Exception |> ignore
-                    failure.Throw()
-                    Unchecked.defaultof<_>
+                    ExceptionCache.rethrowTo context.Failures failure
             finally
                 scope.Release())
 
@@ -636,12 +713,12 @@ type Async2<'T> (invocation: Async2Invocation<'T>) =
     member _.StartIsolated ct =
         Async2Start.startIsolated invocation ct
 
-    /// Builder plumbing: starts this computation as a start of its own, for builder code that awaits it but cannot nest
-    /// it in its own start: an operand of `and!`, which has another token, or a builder without starts.
+    /// Builder plumbing: runs this computation as the new `start`, for builder code that awaits it but cannot nest it in
+    /// its own start: an operand of `and!`, which has another token, or a builder without starts.
     [<EditorBrowsable(EditorBrowsableState.Never)>]
     [<MethodImpl(MethodImplOptions.NoInlining)>]
-    member _.StartAwaited ct =
-        Async2Start.startAwaited invocation ct
+    member _.StartAwaited(start) =
+        Async2Start.startAwaited start invocation
 
     /// Builder plumbing: starts this computation nested in `start`.
     [<EditorBrowsable(EditorBrowsableState.Never)>]
@@ -658,8 +735,20 @@ module Async2BuilderHelpers =
     let inline check (cancellationToken: CancellationToken) =
         cancellationToken.ThrowIfCancellationRequested()
 
+    /// Runs `computation` as a start of its own, and waits for its result.
+    let inline awaitAsStart (context: SourceContext) (computation: Async2<'T>) =
+        let start = Async2Start.Create context.CancellationToken
+        computation.StartAwaited start |> ExceptionCache.awaitStart start context.Failures
+
     let inline ofAsync2 (computation: Async2<'T>) =
-        Source(fun ct -> computation.StartAwaited ct |> ExceptionCache.awaitOutside)
+        Source(fun context -> awaitAsStart context computation)
+
+    /// The context of a source that a frame with context `ctx` runs.
+    let inline sourceContext (ctx: Async2Context<'R>) : SourceContext =
+        {
+            CancellationToken = ctx.CancellationToken
+            Failures = ctx.Start
+        }
 
     /// Starts `computation` nested in the start of the frame with context `ctx`, and waits for its result.
     ///
@@ -769,15 +858,15 @@ type Async2Builder() =
     member inline _.Bind([<InlineIfLambda>] source: Source<'T>, [<InlineIfLambda>] continuation) : Async2Code<'R, 'U> =
         fun ctx ->
             check ctx.CancellationToken
-            (continuation (source.Invoke ctx.CancellationToken)) ctx
+            (continuation (source.Invoke(sourceContext ctx))) ctx
 
     [<NoDynamicInvocation>]
     member inline _.ReturnFrom([<InlineIfLambda>] source: Source<'T>) : Async2Code<'R, 'T> =
-        fun ctx -> source.Invoke ctx.CancellationToken
+        fun ctx -> source.Invoke(sourceContext ctx)
 
     [<NoDynamicInvocation>]
     member inline _.ReturnFromFinal([<InlineIfLambda>] source: Source<'T>) : Async2Code<'R, 'T> =
-        fun ctx -> source.Invoke ctx.CancellationToken
+        fun ctx -> source.Invoke(sourceContext ctx)
 
     [<NoDynamicInvocation>]
     member inline _.MergeSources([<InlineIfLambda>] left: Source<'A>, [<InlineIfLambda>] right: Source<'B>) =
@@ -885,12 +974,12 @@ module Async2BuilderSourceExtensions =
         member inline _.Source(task: ValueTask) = Source(fun _ -> task |> AsyncHelpers.Await)
 
         [<NoDynamicInvocation>]
-        member inline _.Source(_: CurrentCancellationToken) = Source(fun ct -> ct)
+        member inline _.Source(_: CurrentCancellationToken) = Source(fun context -> context.CancellationToken)
 
         // Cold start sources
         [<NoDynamicInvocation>]
         member inline _.Source(computation: Async<'T>) =
-            Source(fun ct -> Async.StartImmediateAsTask(computation, ct) |> AsyncHelpers.Await)
+            Source(fun context -> Async.StartImmediateAsTask(computation, context.CancellationToken) |> AsyncHelpers.Await)
 
 [<AutoOpen>]
 module Async2BuilderImpl =

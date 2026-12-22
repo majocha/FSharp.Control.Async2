@@ -1161,3 +1161,112 @@ module ExceptionCacheTests =
         let trace = traceOf (yieldingRethrowingChain 5000 (fun () -> throwAtSiteB (InvalidOperationException "deep")))
         Assert.Contains("throwAtSiteB", trace)
         Assert.True(trace.Split('\n').Length < 20, trace)
+
+    /// The operands of `and!` run in starts of their own, so the cached failure has to pass from start to start. Only
+    /// the operand `failing` fails. The other one completes.
+    let rec andChain (failing: string) depth (leaf: Async2<int>) =
+        async2 {
+            do! Task.Yield()
+
+            if depth = 0 then
+                return! leaf
+            else
+                let below = andChain failing (depth - 1) leaf
+                let one = async2 { return 1 }
+
+                match failing with
+                | "left" ->
+                    let! x = below
+                    and! y = one
+                    return x + y
+                | "right" ->
+                    let! x = one
+                    and! y = below
+                    return x + y
+                | _ ->
+                    // F# nests the last two operands, so the failure crosses two merges at each level.
+                    let! x = one
+                    and! y = below
+                    and! z = one
+                    return x + y + z
+        }
+
+    [<Theory; InlineData("left"); InlineData("right"); InlineData("middle")>]
+    let ``Deep failure through and! keeps a short trace`` (failing: string) =
+        let leaf = async2 { return throwAtSiteB (InvalidOperationException "deep") }
+        let trace = traceOf (andChain failing 1000 leaf)
+        Assert.Contains("throwAtSiteB", trace)
+        Assert.True(trace.Split('\n').Length < 25, trace)
+
+    [<Theory; InlineData("left"); InlineData("right"); InlineData("middle")>]
+    let ``Deep cancellation through and! keeps a short trace`` (failing: string) =
+        use cts = new CancellationTokenSource()
+        let reached = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let leaf =
+            async2 {
+                let! ct = CurrentCancellationToken
+                reached.SetResult()
+                do! Task.Delay(Timeout.Infinite, ct)
+                return 0
+            }
+
+        let task = Async2.StartImmediateAsTask(andChain failing 1000 leaf, cts.Token)
+        reached.Task.Wait()
+        cts.Cancel()
+        let error = Assert.ThrowsAny<OperationCanceledException>(fun () -> task.GetAwaiter().GetResult() |> ignore)
+        Assert.True(error.StackTrace.Split('\n').Length < 25, error.StackTrace)
+
+    [<Theory; InlineData("left"); InlineData("right"); InlineData("middle")>]
+    let ``New throw after a handler caught a failure of and! gets a new trace`` (failing: string) =
+        let error = InvalidOperationException "shared"
+
+        let computation =
+            async2 {
+                try
+                    let! _ = andChain failing 2 (async2 { return throwAtSiteA error })
+                    ()
+                with _ ->
+                    ()
+
+                return! andChain failing 2 (async2 { return throwAtSiteB error })
+            }
+
+        traceOf computation |> assertSiteB
+
+    [<Theory; InlineData(true); InlineData(false)>]
+    let ``and! rethrows the first failure with its own trace when both operands fail`` (leftFirst: bool) =
+        let first = InvalidOperationException "first"
+
+        // The second operand fails because the first failure cancels its token.
+        let failsFirst = async2 {
+            do! Task.Yield()
+            return throwAtSiteB first
+        }
+
+        let failsSecond = async2 {
+            try
+                do! Async2.Sleep Timeout.Infinite
+            finally
+                throwAtSiteA (InvalidOperationException "second") |> ignore
+
+            return 0
+        }
+
+        let computation =
+            if leftFirst then
+                async2 {
+                    let! x = failsFirst
+                    and! y = failsSecond
+                    return x + y
+                }
+            else
+                async2 {
+                    let! x = failsSecond
+                    and! y = failsFirst
+                    return x + y
+                }
+
+        let ae = Assert.Throws<AggregateException>(fun () -> (Async2.StartImmediateAsTask computation).Wait())
+        Assert.Same(first, ae.InnerException)
+        assertSiteB ae.InnerException.StackTrace

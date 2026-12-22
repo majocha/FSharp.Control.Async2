@@ -123,7 +123,7 @@ module RuntimeAsyncBuilderAwaitableExtensionsHighPriority =
         // Bind also cold-start Async2 computations
         [<NoDynamicInvocation>]
         member inline _.Source(computation: Async2<'T>) =
-            Started(fun () -> computation.StartAwaited CancellationToken.None |> ExceptionCache.awaitOutside)
+            Started(fun () -> Async2BuilderHelpers.awaitAsStart (Async2BuilderSources.SourceContext.OfToken CancellationToken.None) computation)
 
 [<AutoOpen>]
 module RuntimeTask =
