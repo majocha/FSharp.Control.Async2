@@ -7,27 +7,16 @@ open System
 open System.IO
 open System.Net
 open System.Reflection
-open System.Runtime.ExceptionServices
+open System.Runtime.CompilerServices
 open System.Threading
 open System.Threading.Tasks
 
 open Microsoft.FSharp.Core
 open Microsoft.FSharp.Core.CompilerServices
+open Microsoft.FSharp.Control.Async2BuilderHelpers
+open Microsoft.FSharp.Control.Async2BuilderSources
 
 module internal Async2RuntimeHelpers =
-    type TaskCompletionSourceWithCancellation<'T>(cancellationToken: CancellationToken) =
-        let completion = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
-        let cancellationRegistration =
-            cancellationToken.Register(
-                fun () ->
-                    completion.TrySetCanceled(cancellationToken) |> ignore
-            )
-
-        member _.TrySetResult(value: 'T) = completion.TrySetResult(value)
-        member _.Task = completion.Task
-
-        member _.Dispose() = cancellationRegistration.Dispose()
-
     let mutable defaultCancellationTokenSource = new CancellationTokenSource()
 
     let getDefaultCancellationToken () =
@@ -61,17 +50,38 @@ module internal Async2RuntimeHelpers =
 
     let cancellationTokenAsync = Async2(fun ctx -> Task.FromResult(ctx.CancellationToken))
 
-    /// Starts the workers and completes once all of them have finished, whatever their outcome.
-    /// Every bind checks for cancellation before it starts its source, so starting the workers inside
-    /// the bound computation leaves no check between starting and awaiting them: once any worker has
-    /// started, the caller waits for all of them.
-    let startAndJoin (startWorkers: unit -> Task<'W> array) =
-        Async2<unit>(fun _ ->
-            Task.WhenAll(startWorkers ()).ContinueWith(
-                Func<Task<'W array>, unit>(ignore),
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default
+    /// Starts a worker of `scope` on the thread pool, as a start of its own. A failure of the worker settles the scope,
+    /// unless the scope is already cancelled. The task of the worker never fails.
+    let inline startWorker (scope: ConcurrentScope) ([<InlineIfLambda>] body: Async2Context<unit> -> unit) =
+        Async2<unit>(fun ctx ->
+            __runtimeAsyncReturn (
+                try
+                    check ctx.CancellationToken
+                    body ctx
+                with error ->
+                    if not scope.IsCancellationRequested then
+                        // With the trace that the start of the worker cached.
+                        ExceptionCache.failureOf ctx.Start.Failure error |> scope.Settle
+            ))
+        |> startOnThreadPool scope.Token
+
+    /// Starts the workers of a new scope and waits for all of them. Returns the outcome that settled the scope, or
+    /// null, and rethrows a failure. There is no cancellation check between the start and the wait, so once a worker
+    /// has started, the caller waits for all of them.
+    let runWorkers (startWorkers: ConcurrentScope -> Task<unit> array) : Async2<objnull> =
+        Async2(fun ctx ->
+            __runtimeAsyncReturn (
+                let scope = ConcurrentScope.Create ctx.CancellationToken
+
+                try
+                    let finished = Task.WhenAll(startWorkers scope)
+
+                    if not finished.IsCompleted then
+                        AsyncHelpers.UnsafeAwaitAwaiter(finished.GetAwaiter())
+
+                    scope.GetOutcome ctx.Start
+                finally
+                    scope.Release()
             ))
 
     /// Starts `computation` with `start`. When creation options are given, the returned task is created with
@@ -86,25 +96,39 @@ module internal Async2RuntimeHelpers =
             running |> onCompleted (fun running -> completion.TrySetFromTask running |> ignore)
             completion.Task
 
-    /// The result of a callback-driven operation, settled exactly once by whichever comes first:
-    /// the operation itself, after a successful `TryClaim`, or cancellation.
+    /// The result of a callback-driven operation, settled exactly once by whichever comes first: the operation or
+    /// cancellation. Dispose it when the wait is over, to stop listening to cancellation.
     [<Sealed>]
     type OnceCompletion<'T>() =
         let completion = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
         let mutable claimed = 0
-        let mutable registration = new CancellationTokenRegistration()
+        let mutable registration = Unchecked.defaultof<CancellationTokenRegistration>
 
         member _.Task = completion.Task
 
         member _.IsClaimed = Volatile.Read(&claimed) = 1
 
-        /// True only for the first caller, which then stops listening to cancellation.
-        member _.TryClaim() =
-            if Interlocked.Exchange(&claimed, 1) = 0 then
-                registration.Dispose()
-                true
-            else
-                false
+        /// True only for the first caller, which then completes the task.
+        member _.TryClaim() = Interlocked.Exchange(&claimed, 1) = 0
+
+        member this.SetResult(value: 'T) =
+            if this.TryClaim() then
+                completion.SetResult value
+
+        member this.SetException(error: exn) =
+            if this.TryClaim() then
+                completion.SetException error
+
+        member this.SetCanceled(cancellationToken: CancellationToken) =
+            if this.TryClaim() then
+                completion.SetCanceled cancellationToken
+
+        /// Completes a claimed operation with the outcome of `getResult`.
+        member _.Complete(getResult: unit -> 'T) =
+            try
+                completion.TrySetResult(getResult ()) |> ignore
+            with error ->
+                completion.TrySetException error |> ignore
 
         /// On cancellation before the operation claims the result, runs `onCancel` and completes as canceled.
         member this.RegisterCancellation(cancellationToken: CancellationToken, onCancel: unit -> unit) =
@@ -112,13 +136,10 @@ module internal Async2RuntimeHelpers =
                 cancellationToken.Register(fun () ->
                     if this.TryClaim() then
                         onCancel ()
-                        completion.TrySetCanceled cancellationToken |> ignore)
+                        completion.SetCanceled cancellationToken)
 
-        member _.Complete(getResult: unit -> 'T) =
-            try
-                completion.TrySetResult(getResult ()) |> ignore
-            with error ->
-                completion.TrySetException error |> ignore
+        interface IDisposable with
+            member _.Dispose() = registration.Dispose()
 
     /// The IAsyncResult of an operation that `Async2.AsBeginEnd` begins. The operation starts on the thread pool,
     /// so it never completes synchronously.
@@ -331,33 +352,19 @@ type Async2 =
             invalidArg "maxDegreeOfParallelism" (sprintf "maxDegreeOfParallelism must be positive, was %d" maxDegreeOfParallelism)
 
         async2 {
-            let! ct = CurrentCancellationToken
-            use cts = CancellationTokenSource.CreateLinkedTokenSource ct
-            let innerToken = cts.Token
-            let mutable firstFailure : ExceptionDispatchInfo option = None
-            let mutable index = -1
-            let workerCount = min computations.Length maxDegreeOfParallelism
             let results = Array.zeroCreate<'T> computations.Length
-            do! startAndJoin (fun () ->
-                Array.init workerCount (fun _ ->
-                    let worker = async2 {
-                        try 
-                            while index < computations.Length && not innerToken.IsCancellationRequested do
-                                let currentIndex = Interlocked.Increment(&index)
-                                if currentIndex < computations.Length then
-                                    let computation = computations[currentIndex]
-                                    let! result = computation
-                                    results[currentIndex] <- result
-                        with
-                        | exn when not innerToken.IsCancellationRequested ->
-                            let failure = ExceptionDispatchInfo.Capture exn
-                            if Interlocked.CompareExchange(&firstFailure, Some failure, None).IsNone then
-                                cts.Cancel()
-                        | _ -> ()
-                    }
-                    worker |> startOnThreadPool innerToken))
+            let lastStarted = ref -1
 
-            firstFailure |> Option.iter _.Throw()
+            let! _ =
+                runWorkers (fun scope ->
+                    Array.init (min computations.Length maxDegreeOfParallelism) (fun _ ->
+                        startWorker scope (fun ctx ->
+                            let mutable index = Interlocked.Increment &lastStarted.contents
+
+                            while index < computations.Length && not scope.IsCancellationRequested do
+                                results[index] <- awaitNested ctx computations[index]
+                                index <- Interlocked.Increment &lastStarted.contents)))
+
             return results
         }
 
@@ -375,40 +382,21 @@ type Async2 =
     static member Choice(computations: seq<Async2<'T option>>) : Async2<'T option> =
         let computations = computations |> Seq.toArray
         async2 {
-            let! ct = CurrentCancellationToken
-            use cts = CancellationTokenSource.CreateLinkedTokenSource ct
-            let innerToken = cts.Token
-
-            // The first child that returns Some or fails sets the outcome and cancels the other children. As in
+            // The first child that returns Some or fails settles the scope and cancels the other children. As in
             // FSharp.Core, a child that fails after the cancellation does not change the outcome.
-            let mutable outcome: Choice<'T, ExceptionDispatchInfo> option = None
-
-            let settle value =
-                if Interlocked.CompareExchange(&outcome, Some value, None).IsNone then
-                    cts.Cancel()
-
-            let worker computation =
-                async2 {
-                    try
-                        match! computation with
-                        | Some value -> settle (Choice1Of2 value)
-                        | None -> ()
-                    with
-                    | error when not innerToken.IsCancellationRequested ->
-                        settle (Choice2Of2(ExceptionDispatchInfo.Capture error))
-                    | _ -> ()
-                }
-                |> startOnThreadPool innerToken
-
-            do! startAndJoin (fun () -> computations |> Array.map worker)
+            let! outcome =
+                runWorkers (fun scope ->
+                    computations
+                    |> Array.map (fun computation ->
+                        startWorker scope (fun ctx ->
+                            match awaitNested ctx computation with
+                            | Some _ as found -> scope.Settle found
+                            | None -> ())))
 
             return
                 match outcome with
-                | Some (Choice1Of2 value) -> Some value
-                | Some (Choice2Of2 failure) ->
-                    failure.Throw()
-                    None
-                | None -> None
+                | null -> None
+                | found -> found :?> 'T option
         }
 
     static member SwitchToNewThread() : Async2<unit> =
@@ -434,20 +422,14 @@ type Async2 =
         : Async2<'T> =
         async2 {
             let! ct = CurrentCancellationToken
-            let completion = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
-            let mutable completed = 0
+            use completion = new OnceCompletion<'T>()
+            completion.RegisterCancellation(ct, ignore)
 
             // Only the first continuation, or cancellation, completes the computation.
-            let once (complete: unit -> bool) =
-                if Interlocked.CompareExchange(&completed, 1, 0) = 0 then
-                    complete () |> ignore
-
-            use registration = ct.Register(fun () -> once (fun () -> completion.TrySetCanceled ct))
-
             callback (
-                (fun value -> once (fun () -> completion.TrySetResult value)),
-                (fun error -> once (fun () -> completion.TrySetException error)),
-                (fun error -> once (fun () -> completion.TrySetCanceled error.CancellationToken))
+                completion.SetResult,
+                completion.SetException,
+                (fun error -> completion.SetCanceled error.CancellationToken)
             )
 
             return! completion.Task
@@ -499,20 +481,19 @@ type Async2 =
         async2 {
             let! ct = CurrentCancellationToken
 
-            let tcs = TaskCompletionSourceWithCancellation<bool>(ct)
+            use completion = new OnceCompletion<bool>()
+            completion.RegisterCancellation(ct, ignore)
 
-            let callback =
-                WaitOrTimerCallback(fun _ timedOut -> tcs.TrySetResult(not timedOut) |> ignore)
+            let callback = WaitOrTimerCallback(fun _ timedOut -> completion.SetResult(not timedOut))
 
             let handle =
                 ThreadPool.RegisterWaitForSingleObject(waitHandle, callback, null, defaultArg millisecondsTimeout Timeout.Infinite, true)
+
             try
-                return! tcs.Task
+                return! completion.Task
             finally
                 handle.Unregister null |> ignore
-                tcs.Dispose()
         }
-
 
     static member AwaitIAsyncResult(iar: IAsyncResult, ?millisecondsTimeout: int) : Async2<bool> =
         Async2.AwaitWaitHandle(iar.AsyncWaitHandle, ?millisecondsTimeout = millisecondsTimeout)
@@ -526,7 +507,7 @@ type Async2 =
         : Async2<'T> =
         async2 {
             let! ct = CurrentCancellationToken
-            let completion = OnceCompletion<'T>()
+            use completion = new OnceCompletion<'T>()
             completion.RegisterCancellation(ct, fun () -> runCancelAction cancelAction)
 
             let callback =
@@ -587,7 +568,7 @@ type Async2 =
     static member AwaitEvent(event: IEvent<'Delegate, 'T>, ?cancelAction: unit -> unit) : Async2<'T> =
         async2 {
             let! ct = CurrentCancellationToken
-            let completion = OnceCompletion<'T>()
+            use completion = new OnceCompletion<'T>()
             let handler = ref Unchecked.defaultof<'Delegate>
 
             handler.Value <-

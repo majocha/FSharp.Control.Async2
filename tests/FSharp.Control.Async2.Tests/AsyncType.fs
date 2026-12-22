@@ -1198,6 +1198,31 @@ module ExceptionCacheTests =
         Assert.Contains("throwAtSiteB", trace)
         Assert.True(trace.Split('\n').Length < 25, trace)
 
+    let rec parallelChain depth (thrower: unit -> int) : Async2<int> =
+        async2 {
+            if depth = 0 then
+                return thrower ()
+            else
+                let! results = Async2.Parallel [ parallelChain (depth - 1) thrower; async2 { return 1 } ]
+                return Array.sum results
+        }
+
+    let rec choiceChain depth (thrower: unit -> int) : Async2<int option> =
+        async2 {
+            if depth = 0 then
+                return Some(thrower ())
+            else
+                return! Async2.Choice [ choiceChain (depth - 1) thrower; async2 { return None } ]
+        }
+
+    [<Fact>]
+    let ``Deep failure through Parallel and Choice keeps a short trace`` () =
+        let thrower () = throwAtSiteB (InvalidOperationException "deep")
+
+        for trace in [ traceOf (parallelChain 500 thrower); traceOf (choiceChain 500 thrower) ] do
+            Assert.Contains("throwAtSiteB", trace)
+            Assert.True(trace.Split('\n').Length < 25, trace)
+
     [<Theory; InlineData("left"); InlineData("right"); InlineData("middle")>]
     let ``Deep cancellation through and! keeps a short trace`` (failing: string) =
         use cts = new CancellationTokenSource()

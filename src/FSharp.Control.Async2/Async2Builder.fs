@@ -3,6 +3,7 @@ namespace Microsoft.FSharp.Control
 open System
 open System.Runtime.CompilerServices
 open System.ComponentModel
+open System.Diagnostics
 open System.Threading
 open System.Threading.Tasks
 open System.Collections.Generic
@@ -84,7 +85,11 @@ type Async2Start =
         }
 
     interface IFailureSink with
-        member this.Report failure = this.Failure <- Some failure
+        member this.Report failure =
+            // The same failure crosses many frames, so do not allocate at each of them.
+            match this.Failure with
+            | Some current when obj.ReferenceEquals(current, failure) -> ()
+            | _ -> this.Failure <- Some failure
 
 type Async2Invocation<'R> = Async2Context<'R> -> Task<'R>
 
@@ -256,29 +261,26 @@ type ChildAwaiter(start: Async2Start, task: Task) =
 /// and the cost of a deep failure would grow with the square of the depth.
 module ExceptionCache =
 
-    /// Rethrows `error` in a frame of `start`. When `error` is the failure that propagates through the start, it is
-    /// rethrown with the trace of its throw. A user handler that rethrows the same object propagates the failure. Any
-    /// other failure is a new throw: from user code, from a foreign awaiter, or a throw after a handler handled the
-    /// failure. Its trace is captured here, and it becomes the failure that propagates.
-    let rethrow (start: Async2Start) (error: exn) : 'T =
-        let failure =
-            match start.Failure with
-            | Some failure when obj.ReferenceEquals(failure.SourceException, error) -> failure
-            | _ ->
-                let failure = ExceptionDispatchInfo.Capture error
-                start.Failure <- Some failure
-                failure
-
-        failure.Throw()
-        Unchecked.defaultof<_>
-
     /// The failure to rethrow for `error`: `cached` when it holds the same object, else a new capture.
     let failureOf (cached: ExceptionDispatchInfo option) (error: exn) =
         match cached with
         | Some failure when obj.ReferenceEquals(failure.SourceException, error) -> failure
         | _ -> ExceptionDispatchInfo.Capture error
 
+    /// The exception of `task`, which failed or was cancelled.
+    let errorOf (task: Task) : exn =
+        match task.Exception with
+        | null ->
+            // Cancelled: only the awaiter can produce the OperationCanceledException the task holds.
+            try
+                task.GetAwaiter().GetResult()
+                Unchecked.defaultof<_>
+            with error ->
+                error
+        | failure -> failure.InnerExceptions[0]
+
     /// Reports `failure` to `sink`, if there is one, and rethrows it with the trace of its throw.
+    [<StackTraceHidden>]
     let rethrowTo (sink: IFailureSink | null) (failure: ExceptionDispatchInfo) : 'T =
         match sink with
         | null -> ()
@@ -287,44 +289,48 @@ module ExceptionCache =
         failure.Throw()
         Unchecked.defaultof<_>
 
-    /// Rethrows `error`, the failure of the whole start `child`, in a frame that does not belong to `child`.
-    let rethrowFrom (child: Async2Start) (sink: IFailureSink | null) (error: exn) : 'T =
-        failureOf child.Failure error |> rethrowTo sink
+    /// Rethrows the failure of `task`, a child of a frame of `start`, in that frame. When it is the failure that
+    /// propagates through the start, it is rethrown with the trace of its throw. A user handler that rethrows the same
+    /// object propagates the failure. Any other failure is a new throw: from user code, from a foreign awaiter, or a
+    /// throw after a handler handled the failure. Its trace is captured here, and it becomes the failure that
+    /// propagates.
+    [<StackTraceHidden; MethodImpl(MethodImplOptions.NoInlining)>]
+    let rethrowChild (start: Async2Start) (task: Task<'T>) : 'T =
+        errorOf task |> failureOf start.Failure |> rethrowTo start
+
+    /// Rethrows the failure of `task`, the task of the whole start `child`, in a frame that does not belong to `child`.
+    [<StackTraceHidden; MethodImpl(MethodImplOptions.NoInlining)>]
+    let rethrowStart (child: Async2Start) (sink: IFailureSink | null) (task: Task<'T>) : 'T =
+        errorOf task |> failureOf child.Failure |> rethrowTo sink
 
     /// For a failure that a user handler handled. A later throw of the same object is then a new throw.
     let handled (start: Async2Start) = start.Failure <- None
 
-    /// Awaits `task` and passes its failure to `rethrow`. The wait itself never throws: awaiting a faulted task
-    /// directly would throw once in the awaiter, again where the suspended frame resumes, and a third time here, so a
-    /// failure crossing one frame would cost three throws instead of one. `UnsafeAwaitAwaiter` only waits for
-    /// completion and never calls `GetResult`; unlike awaiting a `ConfigureAwait(SuppressThrowing)` awaitable, it
-    /// allocates nothing beyond what `Await` does.
-    let inline awaitWith ([<InlineIfLambda>] rethrow: exn -> 'T) (task: Task<'T>) =
+    // The awaits below never throw while they wait: awaiting a faulted task directly would throw once in the awaiter,
+    // again where the suspended frame resumes, and a third time here, so a failure crossing one frame would cost three
+    // throws instead of one. `UnsafeAwaitAwaiter` only waits for completion and never calls `GetResult`; unlike
+    // awaiting a `ConfigureAwait(SuppressThrowing)` awaitable, it allocates nothing beyond what `Await` does. The
+    // failure path is a call, so that each `let!` adds little code to the frame.
+
+    /// Awaits `task`, a child of a frame of `start`, in that frame.
+    let inline await (start: Async2Start) (task: Task<'T>) : 'T =
+        if not task.IsCompleted then
+            ChildAwaiter.Await(start, task)
+
+        if task.IsCompletedSuccessfully then
+            task.Result
+        else
+            rethrowChild start task
+
+    /// Awaits `task`, the task of the whole start `child`, in a frame that does not belong to `child`.
+    let inline awaitStart (child: Async2Start) (sink: IFailureSink | null) (task: Task<'T>) : 'T =
         if not task.IsCompleted then
             AsyncHelpers.UnsafeAwaitAwaiter(task.GetAwaiter())
 
         if task.IsCompletedSuccessfully then
             task.Result
         else
-            match task.Exception with
-            | null ->
-                // Cancelled: only the awaiter can produce the OperationCanceledException the task holds.
-                try
-                    task.GetAwaiter().GetResult()
-                with error ->
-                    rethrow error
-            | failure -> rethrow failure.InnerExceptions[0]
-
-    /// Awaits `task`, a child of a frame of `start`, in that frame.
-    let inline await (start: Async2Start) (task: Task<'T>) =
-        if not task.IsCompleted then
-            ChildAwaiter.Await(start, task)
-
-        awaitWith (fun error -> rethrow start error) task
-
-    /// Awaits `task`, the task of the whole start `child`, in a frame that does not belong to `child`.
-    let inline awaitStart (child: Async2Start) (sink: IFailureSink | null) (task: Task<'T>) =
-        awaitWith (fun error -> rethrowFrom child sink error) task
+            rethrowStart child sink task
 
 module internal ExecutionContext =
     /// Makes `context` the execution context of this thread. When it is already current, nothing is restored.
@@ -519,31 +525,28 @@ module Async2BuilderSources =
     let inline ofCancellableAwaitable cancellableAwaitable =
         Source(fun context -> cancellableAwaitable context.CancellationToken |> Awaitable.getAwaiter |> Awaiter.await)
 
-    /// Builder plumbing: the cancellation scope of one `and!`. Both operands run with its token, as the computations of
-    /// `Async.Parallel` do. The first operand that fails cancels the scope, and with it the other operand. The scope
-    /// is linked to the token of the start.
+    /// Builder plumbing: the scope of operations that run at the same time: the operands of `and!`, or the computations
+    /// of `Async2.Parallel` and `Async2.Choice`. They run with its token, which is linked to the token of the start. The
+    /// first outcome that settles the scope cancels it, and with it the other operations. That is the first failure and,
+    /// for `Choice`, also the first result.
     [<Sealed; EditorBrowsable(EditorBrowsableState.Never)>]
-    type MergeScope private () =
+    type ConcurrentScope private () =
         inherit CancellationTokenSource()
 
-        static let cancelScope = Action<obj>(fun scope -> (scope :?> MergeScope).CancelFromParent())
+        static let cancelScope = Action<obj>(fun scope -> (scope :?> ConcurrentScope).CancelFromParent())
 
         let mutable registration = Unchecked.defaultof<CancellationTokenRegistration>
 
-        /// 1 after an operand claimed the first failure.
-        let mutable failureClaimed = 0
+        /// Null until the scope is settled. A failure is an `ExceptionDispatchInfo`, with the trace of its throw.
+        let mutable outcome: objnull = null
 
-        /// The parties that release the scope: the merge, the watcher while the left operand is pending, and a
+        /// The parties that release the scope: the code that created it, the watcher of a pending operand, and a
         /// cancellation that continues on the thread pool. The last one disposes the scope, so no party cancels a
         /// disposed scope.
         let mutable owners = 1
 
-        /// The cached failures that the operands reported. Each operand reports at most once, before it completes.
-        let mutable firstReport: ExceptionDispatchInfo option = None
-        let mutable secondReport: ExceptionDispatchInfo option = None
-
         static member Create(parent: CancellationToken) =
-            let scope = new MergeScope()
+            let scope = new ConcurrentScope()
 
             if parent.CanBeCanceled then
                 // A parent that is already cancelled cancels the scope here.
@@ -562,7 +565,22 @@ module Async2BuilderSources =
             elif Interlocked.CompareExchange(&owners, current + 1, current) = current then true
             else this.TryAddOwner()
 
-        /// Cancels the scope when its parent is cancelled. In a chain of nested `and!`, each scope is the parent of the
+        member this.Release() =
+            if Interlocked.Decrement &owners = 0 then
+                // This waits for a parent callback that runs on another thread, so the callback never cancels a
+                // disposed scope.
+                registration.Dispose()
+                this.Dispose()
+
+        /// Cancels the scope. An exception from a cancellation callback is ignored: all callbacks ran, no caller can
+        /// receive it on every path, and it would hide the outcome of the scope or end the process.
+        member private this.CancelQuietly() =
+            try
+                this.Cancel()
+            with _ ->
+                ()
+
+        /// Cancels the scope when its parent is cancelled. In a chain of nested scopes, each scope is the parent of the
         /// next one, so the cancellation goes one call deeper at each level. On a low stack it continues on the thread
         /// pool.
         member private this.CancelFromParent() =
@@ -570,76 +588,63 @@ module Async2BuilderSources =
                 this.Cancel()
             elif this.TryAddOwner() then
                 ThreadPool.UnsafeQueueUserWorkItem(
-                    (fun (scope: MergeScope) ->
-                        try
-                            scope.Cancel()
-                        with _ ->
-                            // A cancellation callback threw. No caller can receive the exception here, and it would
-                            // end the process.
-                            ()
-
+                    (fun (scope: ConcurrentScope) ->
+                        scope.CancelQuietly()
                         scope.Release()),
                     this,
                     false
                 )
                 |> ignore
 
-        /// Reports that an operand failed. The first failure is the failure of the `and!`: it cancels the scope, and
-        /// only that call returns true.
-        member this.TryFail() =
-            if Interlocked.Exchange(&failureClaimed, 1) = 0 then
-                try
-                    this.Cancel()
-                with _ ->
-                    // A cancellation callback of an operand threw. All callbacks ran, and the failure of the operand
-                    // is the one to report. In the watcher, an exception here would end the process.
-                    ()
+        /// Settles the scope with `value`, unless it is settled, and cancels the other operations.
+        member this.Settle(value: obj) =
+            if isNull (Interlocked.CompareExchange(&outcome, value, null)) then
+                this.CancelQuietly()
 
-                true
-            else
-                false
+        /// Settles the scope with the failure `error` of an operation that did not report it.
+        member this.Fail(error: exn) =
+            if isNull (Volatile.Read &outcome) then
+                this.Settle(ExceptionDispatchInfo.Capture error)
 
-        /// Cancels the scope when the left operand fails first, so the right operand stops while the merge still runs
-        /// it. Call it only before the right operand starts.
-        member this.WatchLeft(task: Task) =
-            if task.IsCompleted then
-                this.LeftCompleted task
+        interface IFailureSink with
+            member this.Report failure = this.Settle failure
+
+        member private this.Completed(operand: Task) =
+            if not operand.IsCompletedSuccessfully then
+                // This also observes the failure, so it does not reach TaskScheduler.UnobservedTaskException.
+                this.Fail(ExceptionCache.errorOf operand)
+
+        /// Settles the scope as soon as `operand` fails, while the code that created the scope runs another operand.
+        member this.Watch(operand: Task) =
+            if operand.IsCompleted then
+                this.Completed operand
             else
                 // The parent can cancel the scope on another thread at the same time.
                 Interlocked.Increment &owners |> ignore
 
-                task
+                operand
                     .GetAwaiter()
                     .UnsafeOnCompleted(fun () ->
-                        this.LeftCompleted task
+                        this.Completed operand
                         this.Release())
 
-        /// The failure to rethrow for `error`, the failure of an operand that completed.
-        member _.FailureOf(error: exn) =
-            match firstReport with
-            | Some failure when obj.ReferenceEquals(failure.SourceException, error) -> failure
-            | _ -> ExceptionCache.failureOf secondReport error
+        /// The outcome after all operations completed, or null. Rethrows a failure and reports it to `sink`.
+        [<StackTraceHidden>]
+        member _.GetOutcome(sink: IFailureSink | null) : objnull =
+            match outcome with
+            | :? ExceptionDispatchInfo as failure -> ExceptionCache.rethrowTo sink failure
+            | outcome -> outcome
 
-        interface IFailureSink with
-            member _.Report failure =
-                let report = Some failure
+        /// The result of the watched and completed `operand`, after all operations completed. Rethrows the failure of
+        /// the scope and reports it to `sink`.
+        [<StackTraceHidden>]
+        member this.GetResult(operand: Task<'T>, sink: IFailureSink | null) : 'T =
+            // The watcher can run after the code that waited for the operand.
+            this.Completed operand
+            this.GetOutcome sink |> ignore
+            operand.Result
 
-                // The operands can fail at the same time, on two threads.
-                if Interlocked.CompareExchange(&firstReport, report, None).IsSome then
-                    secondReport <- report
-
-        member private this.LeftCompleted(task: Task) =
-            if not task.IsCompletedSuccessfully then
-                this.TryFail() |> ignore
-
-        member this.Release() =
-            if Interlocked.Decrement(&owners) = 0 then
-                // This waits for a parent callback that runs on another thread, so the callback never cancels a
-                // disposed scope.
-                registration.Dispose()
-                this.Dispose()
-
-    /// Runs the operands of `and!` in a `MergeScope`, with the failure rules of `Async.Parallel`:
+    /// Runs the operands of `and!` in a `ConcurrentScope`, with the failure rules of `Async.Parallel`:
     ///
     /// - `left` starts as a task that runs until it first suspends. Then `right` runs, and the merge waits for `left`.
     ///   So the operands start from left to right. F# nests three or more operands from the right, so they also start
@@ -649,12 +654,12 @@ module Async2BuilderSources =
     /// - When `left` fails before `right` starts, `right` still runs, with a cancelled token. A cold computation stops
     ///   at its first check. A hot task already runs, so the merge has to wait for it.
     ///
-    /// The operands run in starts of their own, so each has its own `ExceptionCache`. The scope collects their cached
-    /// failures, and the merge reports the one that it rethrows. Otherwise the trace would grow at each level of nested
-    /// `and!`.
+    /// The operands run in starts of their own, so each has its own `ExceptionCache`. An operand reports its cached
+    /// failure to the scope, and the scope reports it to the start of the merge. Otherwise the trace would grow at each
+    /// level of nested `and!`.
     let inline merge ([<InlineIfLambda>] left: Source<'A>) ([<InlineIfLambda>] right: Source<'B>) =
         Source(fun context ->
-            let scope = MergeScope.Create context.CancellationToken
+            let scope = ConcurrentScope.Create context.CancellationToken
 
             try
                 let operandContext =
@@ -665,36 +670,19 @@ module Async2BuilderSources =
 
                 let leftTask = __runtimeAsyncReturn (left.Invoke operandContext)
 
-                scope.WatchLeft leftTask
-
-                let mutable rightFailure = ValueNone
+                scope.Watch leftTask
 
                 let rightResult =
                     try
                         right.Invoke operandContext
                     with error ->
-                        // A right failure that is not first follows the left failure, which the merge rethrows.
-                        if scope.TryFail() then
-                            rightFailure <- ValueSome(scope.FailureOf error)
-
+                        scope.Fail error
                         Unchecked.defaultof<'B>
 
                 if not leftTask.IsCompleted then
                     AsyncHelpers.UnsafeAwaitAwaiter(leftTask.GetAwaiter())
 
-                match rightFailure with
-                | ValueNone ->
-                    let leftResult =
-                        leftTask
-                        |> ExceptionCache.awaitWith (fun error ->
-                            scope.FailureOf error |> ExceptionCache.rethrowTo context.Failures)
-
-                    struct (leftResult, rightResult)
-                | ValueSome failure ->
-                    // Observe a left failure that the cancellation caused, so that it does not reach
-                    // TaskScheduler.UnobservedTaskException.
-                    leftTask.Exception |> ignore
-                    ExceptionCache.rethrowTo context.Failures failure
+                struct (scope.GetResult(leftTask, context.Failures), rightResult)
             finally
                 scope.Release())
 

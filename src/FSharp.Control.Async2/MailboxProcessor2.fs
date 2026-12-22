@@ -106,14 +106,14 @@ type private MailboxProcessor2Queue<'Msg>(cancellationSupported: bool, isThrowEx
 
     /// True when a message may have arrived, false when `timeout` passes first. An expired or canceled
     /// wait unregisters itself, so it cannot take the signal meant for a later wait.
-    member private this.WaitForArrival(timeout: TimeSpan, observeCancellation: bool) : Async2<bool> =
+    member private this.WaitForArrival(timeout: TimeSpan) : Async2<bool> =
         async2 {
             let! ct = CurrentCancellationToken
             let waiting = this.AwaitArrival()
 
             try
                 try
-                    return! waiting.WaitAsync(timeout, (if observeCancellation then ct else CancellationToken.None))
+                    return! waiting.WaitAsync(timeout, ct)
                 with :? TimeoutException ->
                     return false
             finally
@@ -123,35 +123,48 @@ type private MailboxProcessor2Queue<'Msg>(cancellationSupported: bool, isThrowEx
     /// Like FSharp.Core, an infinite wait observes cancellation only when the mailbox was given a token.
     member private this.WaitForArrival(timeout: int) =
         if timeout < 0 && not cancellationSupported then
-            this.WaitForArrival(Timeout.InfiniteTimeSpan, false)
+            // Only the signal ends this wait, and the signal unregisters the reader.
+            Async2(fun _ -> this.AwaitArrival())
         else
-            this.WaitForArrival(TimeSpan.FromMilliseconds(float timeout), true)
+            this.WaitForArrival(TimeSpan.FromMilliseconds(float timeout))
 
-    member private this.ReceiveCore(timeout: int) : Async2<'Msg voption> =
-        let rec receive () =
-            async2 {
-                match this.TryTake() with
-                | ValueSome message -> return ValueSome message
-                | ValueNone ->
-                    let! signaled = this.WaitForArrival timeout
-                    if signaled then return! receive ()
-                    else return ValueNone
-            }
+    /// Waits until a message arrives. Call it when there is no message.
+    member private this.ReceiveNext(timeout: int) : Async2<'Msg voption> =
+        async2 {
+            let mutable message = ValueNone
+            let mutable waiting = true
 
-        receive ()
+            while waiting do
+                let! signaled = this.WaitForArrival timeout
+
+                if signaled then
+                    message <- this.TryTake()
+
+                waiting <- signaled && message.IsNone
+
+            return message
+        }
+
+    // The members below take an available message without a nested computation.
 
     member this.TryReceive(timeout: int) : Async2<'Msg option> =
         async2 {
-            match! this.ReceiveCore timeout with
+            match this.TryTake() with
             | ValueSome message -> return Some message
-            | ValueNone -> return None
+            | ValueNone ->
+                match! this.ReceiveNext timeout with
+                | ValueSome message -> return Some message
+                | ValueNone -> return None
         }
 
     member this.Receive(timeout: int) : Async2<'Msg> =
         async2 {
-            match! this.ReceiveCore timeout with
+            match this.TryTake() with
             | ValueSome message -> return message
-            | ValueNone -> return raise (TimeoutException("The mailbox receive operation timed out."))
+            | ValueNone ->
+                match! this.ReceiveNext timeout with
+                | ValueSome message -> return message
+                | ValueNone -> return raise (TimeoutException("The mailbox receive operation timed out."))
         }
 
     member this.TryScan(scanner: 'Msg -> Async2<'T> option, timeout: int) : Async2<'T option> =
@@ -181,7 +194,7 @@ type private MailboxProcessor2Queue<'Msg>(cancellationSupported: bool, isThrowEx
                     let deadline = Environment.TickCount64 + int64 timeout
                     return! scan (fun () ->
                         let remaining = max 0L (deadline - Environment.TickCount64)
-                        this.WaitForArrival(TimeSpan.FromMilliseconds(float remaining), true))
+                        this.WaitForArrival(TimeSpan.FromMilliseconds(float remaining)))
         }
 
     member this.Scan(scanner: 'Msg -> Async2<'T> option, timeout: int) : Async2<'T> =
