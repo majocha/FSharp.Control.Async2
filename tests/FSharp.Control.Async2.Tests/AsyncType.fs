@@ -1223,6 +1223,62 @@ module ExceptionCacheTests =
             Assert.Contains("throwAtSiteB", trace)
             Assert.True(trace.Split('\n').Length < 25, trace)
 
+    /// These sources need no type annotation.
+    [<Fact>]
+    let ``let! passes the token to a function that creates a task`` () =
+        use cts = new CancellationTokenSource()
+        let seen = ResizeArray<CancellationToken>()
+
+        let create value (ct: CancellationToken) =
+            task {
+                do! Task.Yield()
+                lock seen (fun () -> seen.Add ct)
+                return value
+            }
+
+        let computation =
+            async2 {
+                let! a = fun ct -> create 1 ct
+                let! b = create 2
+                let! c = fun ct -> ValueTask<int>(create 3 ct)
+                do! fun ct -> create 0 ct :> Task
+                do! fun ct -> ValueTask(create 0 ct :> Task)
+                let! d = fun ct -> create 4 ct
+                and! e = fun ct -> create 5 ct
+                return a, b, c, d, e
+            }
+
+        Assert.Equal((1, 2, 3, 4, 5), Async2.StartImmediateAsTask(computation, cts.Token).Result)
+        Assert.Equal(7, seen.Count)
+        // The operands of `and!` get the token of their scope.
+        Assert.All(Seq.take 5 seen, fun ct -> Assert.Equal(cts.Token, ct))
+
+    [<Fact>]
+    let ``let! of a function that creates a task fails or stops as the task does`` () =
+        use cts = new CancellationTokenSource()
+        let mutable created = 0
+
+        let failing =
+            async2 {
+                try
+                    let! value = fun ct -> Task.FromException<int>(InvalidOperationException "cold")
+                    return string value
+                with error ->
+                    return error.Message
+            }
+
+        Assert.Equal("cold", Async2.StartImmediateAsTask(failing).Result)
+
+        let cancelled =
+            async2 {
+                cts.Cancel()
+                do! fun ct -> created <- created + 1; Task.CompletedTask
+            }
+
+        let task = Async2.StartImmediateAsTask(cancelled, cts.Token)
+        Assert.ThrowsAny<OperationCanceledException>(fun () -> task.GetAwaiter().GetResult()) |> ignore
+        Assert.Equal(0, created)
+
     [<Theory; InlineData("left"); InlineData("right"); InlineData("middle")>]
     let ``Deep cancellation through and! keeps a short trace`` (failing: string) =
         use cts = new CancellationTokenSource()

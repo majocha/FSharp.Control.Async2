@@ -970,5 +970,27 @@ module Async2BuilderSourceExtensions =
             Source(fun context -> Async.StartImmediateAsTask(computation, context.CancellationToken) |> AsyncHelpers.Await)
 
 [<AutoOpen>]
+module Async2BuilderColdTaskExtensions =
+    type Async2Builder with
+
+        // The general overloads accept these sources too. But the runtime creates no task for an async method only if
+        // the await is directly on the call, and an awaiter hides the call.
+        [<NoDynamicInvocation>]
+        member inline _.Source([<InlineIfLambda>] createTask: CancellationToken -> Task<'T>) =
+            Source(fun context -> AsyncHelpers.Await(createTask context.CancellationToken))
+
+        [<NoDynamicInvocation>]
+        member inline _.Source([<InlineIfLambda>] createTask: CancellationToken -> Task) =
+            Source(fun context -> AsyncHelpers.Await(createTask context.CancellationToken))
+
+        [<NoDynamicInvocation>]
+        member inline _.Source([<InlineIfLambda>] createTask: CancellationToken -> ValueTask<'T>) =
+            Source(fun context -> AsyncHelpers.Await(createTask context.CancellationToken))
+
+        [<NoDynamicInvocation>]
+        member inline _.Source([<InlineIfLambda>] createTask: CancellationToken -> ValueTask) =
+            Source(fun context -> AsyncHelpers.Await(createTask context.CancellationToken))
+
+[<AutoOpen>]
 module Async2BuilderImpl =
     let async2 = Async2Builder()
