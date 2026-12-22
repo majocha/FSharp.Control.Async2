@@ -12,6 +12,7 @@
     <Compile Include="AsyncSeq2Builder.fs" />
     <Compile Include="RuntimeTaskBuilder.fs" />
     <Compile Include="TaskSeqUtilities.fs" />
+    <Compile Include="AsyncSeq2Direct.fs" />
     <Compile Include="AsyncSeq2Internal.fs" />
     <Compile Include="AsyncSeq2.fsi" />
     <Compile Include="AsyncSeq2.fs" />

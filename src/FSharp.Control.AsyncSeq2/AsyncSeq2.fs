@@ -28,10 +28,7 @@ type AsyncSeq2 private () =
 
     static member map(projection: 'T -> 'U) (source: AsyncSeq2<'T>) : AsyncSeq2<'U> =
         AsyncSeq2.CheckSource source
-        asyncSeq2 {
-            for value in source do
-                yield projection value
-        }
+        AsyncSeq2Implementation.AsyncSeq2Direct.map projection source
 
     static member mapAsync(projection: 'T -> Async2<'U>) (source: AsyncSeq2<'T>) : AsyncSeq2<'U> =
         AsyncSeq2.CheckSource source
@@ -43,11 +40,7 @@ type AsyncSeq2 private () =
 
     static member filter(predicate: 'T -> bool) (source: AsyncSeq2<'T>) : AsyncSeq2<'T> =
         AsyncSeq2.CheckSource source
-        asyncSeq2 {
-            for value in source do
-                if predicate value then
-                    yield value
-        }
+        AsyncSeq2Implementation.AsyncSeq2Direct.filter predicate source
 
     static member collect(projection: 'T -> AsyncSeq2<'U>) (source: AsyncSeq2<'T>) : AsyncSeq2<'U> =
         AsyncSeq2.CheckSource source

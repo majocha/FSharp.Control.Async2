@@ -610,18 +610,16 @@ module internal AsyncSeq2Internal =
         checkNonNull (nameof source) source
 
         match mapper with
-        | CountableAction mapper -> asyncSeq2 {
-            let mutable i = 0
+        | CountableAction mapper ->
+            source
+            |> AsyncSeq2Direct.chooseWith (fun () ->
+                let mutable i = -1
 
-            for c in source do
-                yield mapper i c
-                i <- i + 1
-          }
+                fun c ->
+                    i <- i + 1
+                    ValueSome(mapper i c))
 
-        | SimpleAction mapper -> asyncSeq2 {
-            for c in source do
-                yield mapper c
-          }
+        | SimpleAction mapper -> AsyncSeq2Direct.map mapper source
 
         | AsyncCountableAction mapper -> asyncSeq2 {
             let mutable i = 0
@@ -1039,80 +1037,52 @@ module internal AsyncSeq2Internal =
     let choose chooser (source: AsyncSeq2<_>) =
         checkNonNull (nameof source) source
 
-        asyncSeq2 {
+        match chooser with
+        | TryPick picker -> AsyncSeq2Direct.choose (fun item -> picker item |> ValueOption.ofOption) source
 
-            match chooser with
-            | TryPick picker ->
-                for item in source do
-                    match picker item with
-                    | Some value -> yield value
-                    | None -> ()
-
-            | TryPickAsync picker ->
-                for item in source do
-                    match! picker item with
-                    | Some value -> yield value
-                    | None -> ()
-        }
+        | TryPickAsync picker -> asyncSeq2 {
+            for item in source do
+                match! picker item with
+                | Some value -> yield value
+                | None -> ()
+          }
 
     let chooseV chooser (source: AsyncSeq2<_>) =
         checkNonNull (nameof source) source
 
-        asyncSeq2 {
+        match chooser with
+        | TryPickV picker -> AsyncSeq2Direct.choose picker source
 
-            match chooser with
-            | TryPickV picker ->
-                for item in source do
-                    match picker item with
-                    | ValueSome value -> yield value
-                    | ValueNone -> ()
-
-            | TryPickVAsync picker ->
-                for item in source do
-                    match! picker item with
-                    | ValueSome value -> yield value
-                    | ValueNone -> ()
-        }
+        | TryPickVAsync picker -> asyncSeq2 {
+            for item in source do
+                match! picker item with
+                | ValueSome value -> yield value
+                | ValueNone -> ()
+          }
 
     let filter predicate (source: AsyncSeq2<_>) =
         checkNonNull (nameof source) source
 
-        asyncSeq2 {
-            match predicate with
-            | Predicate syncPredicate ->
-                for item in source do
-                    if syncPredicate item then
-                        yield item
+        match predicate with
+        | Predicate predicate -> AsyncSeq2Direct.filter predicate source
 
-            | PredicateAsync asyncPredicate ->
-                for item in source do
-                    match! asyncPredicate item with
-                    | true -> yield item
-                    | false -> ()
-        }
-
-    let distinct (source: AsyncSeq2<_>) =
-        checkNonNull (nameof source) source
-
-        asyncSeq2 {
-            // only create hashset when we start iterating; sequential so plain HashSet suffices
-            let seen = HashSet<_>(HashIdentity.Structural)
-
+        | PredicateAsync predicate -> asyncSeq2 {
             for item in source do
-                if seen.Add item then
-                    yield item
-        }
+                match! predicate item with
+                | true -> yield item
+                | false -> ()
+          }
 
     let distinctBy (projection: _ -> _) (source: AsyncSeq2<_>) =
         checkNonNull (nameof source) source
 
-        asyncSeq2 {
+        source
+        |> AsyncSeq2Direct.chooseWith (fun () ->
+            // Only one step runs at a time, so a plain HashSet is sufficient.
             let seen = HashSet<_>(HashIdentity.Structural)
+            fun item -> if seen.Add(projection item) then ValueSome item else ValueNone)
 
-            for item in source do
-                if seen.Add(projection item) then
-                    yield item
-        }
+    let distinct (source: AsyncSeq2<_>) = distinctBy id source
 
     let distinctByAsync (projection: _ -> #Task<_>) (source: AsyncSeq2<_>) =
         checkNonNull (nameof source) source
@@ -1395,43 +1365,22 @@ module internal AsyncSeq2Internal =
 
         }
 
-    let distinctUntilChanged (source: AsyncSeq2<_>) =
-        checkNonNull (nameof source) source
-
-        asyncSeq2 {
-            use e = source.GetAsyncEnumerator(FSharp.Core.CompilerServices.StateMachineHelpers.__runtimeAsyncSequenceCancellationToken())
-            let! hasFirst = e.MoveNextAsync()
-
-            if hasFirst then
-                let mutable previous = e.Current
-                yield previous
-
-                while! e.MoveNextAsync() do
-                    let current = e.Current
-
-                    if current <> previous then
-                        yield current
-                        previous <- current
-        }
-
     let distinctUntilChangedWith (comparer: 'T -> 'T -> bool) (source: AsyncSeq2<_>) =
         checkNonNull (nameof source) source
 
-        asyncSeq2 {
-            use e = source.GetAsyncEnumerator(FSharp.Core.CompilerServices.StateMachineHelpers.__runtimeAsyncSequenceCancellationToken())
-            let! hasFirst = e.MoveNextAsync()
+        source
+        |> AsyncSeq2Direct.chooseWith (fun () ->
+            let mutable previous = ValueNone
 
-            if hasFirst then
-                let mutable previous = e.Current
-                yield previous
+            fun item ->
+                match previous with
+                | ValueSome last when comparer last item -> ValueNone
+                | _ ->
+                    previous <- ValueSome item
+                    previous)
 
-                while! e.MoveNextAsync() do
-                    let current = e.Current
-
-                    if not (comparer previous current) then
-                        yield current
-                        previous <- current
-        }
+    let distinctUntilChanged (source: AsyncSeq2<_>) =
+        distinctUntilChangedWith (fun previous current -> current = previous) source
 
     let distinctUntilChangedWithAsync (comparer: 'T -> 'T -> #Task<bool>) (source: AsyncSeq2<_>) =
         checkNonNull (nameof source) source
@@ -1456,18 +1405,14 @@ module internal AsyncSeq2Internal =
     let pairwise (source: AsyncSeq2<_>) =
         checkNonNull (nameof source) source
 
-        asyncSeq2 {
-            use e = source.GetAsyncEnumerator(FSharp.Core.CompilerServices.StateMachineHelpers.__runtimeAsyncSequenceCancellationToken())
-            let! hasFirst = e.MoveNextAsync()
+        source
+        |> AsyncSeq2Direct.chooseWith (fun () ->
+            let mutable previous = ValueNone
 
-            if hasFirst then
-                let mutable previous = e.Current
-
-                while! e.MoveNextAsync() do
-                    let current = e.Current
-                    yield previous, current
-                    previous <- current
-        }
+            fun item ->
+                let pair = previous |> ValueOption.map (fun last -> last, item)
+                previous <- ValueSome item
+                pair)
 
     let groupBy (projector: ProjectorAction<'T, 'Key, _>) (source: AsyncSeq2<_>) =
         checkNonNull (nameof source) source

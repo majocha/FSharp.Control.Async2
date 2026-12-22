@@ -83,6 +83,183 @@ let ``mergeAll yields every item of many sources and stops them all when the con
     Assert.Single(AsyncSeq2.mergeAll [ for i in 1 .. count -> endless i ] |> AsyncSeq2.take 1 |> drain) |> ignore
     Assert.Equal(count, stopped)
 
+/// A source that records its calls. Each step suspends if `suspends`. The step after `failAt` items fails.
+type private ProbeSource(suspends: bool, count: int, failAt: int, failOpen: bool, failDispose: bool) =
+    member val Log = ResizeArray<string>()
+    member val Token = CancellationToken.None with get, set
+    interface IAsyncEnumerable<int> with
+        member this.GetAsyncEnumerator token =
+            this.Token <- token
+            this.Log.Add "open"
+            if failOpen then invalidOp "open"
+            let mutable current = 0
+            { new IAsyncEnumerator<int> with
+                member _.Current = current
+                member _.MoveNextAsync() =
+                    if current = failAt then invalidOp "step"
+                    current <- current + 1
+                    let hasNext = current <= count
+                    if suspends then
+                        ValueTask<bool>(task {
+                            do! Task.Yield()
+                            return hasNext
+                        })
+                    else
+                        ValueTask<bool> hasNext
+                member _.DisposeAsync() =
+                    this.Log.Add "dispose"
+                    if failDispose then invalidOp "dispose"
+                    ValueTask() }
+
+/// What a consumer sees: the items, then how the enumeration ended, and the calls that the source received.
+let private observe (source: ProbeSource) (sequence: IAsyncEnumerable<string>) =
+    use cts = new CancellationTokenSource()
+    let seen = ResizeArray<string>()
+    let consume (enumerator: IAsyncEnumerator<string>) = task {
+        try
+            let mutable running = true
+            while running do
+                let! hasNext = enumerator.MoveNextAsync()
+                running <- hasNext
+                if hasNext then
+                    seen.Add enumerator.Current
+            seen.Add $"end, current is null: {isNull enumerator.Current}"
+        with error ->
+            seen.Add $"failed: {error.Message}"
+        seen.Add(String.Join(",", source.Log))
+        let! again = enumerator.MoveNextAsync()
+        do! enumerator.DisposeAsync()
+        do! enumerator.DisposeAsync()
+        seen.Add $"again: {again}, {source.Log.Count} calls, token passed: {source.Token = cts.Token}"
+    }
+    let enumerator = sequence.GetAsyncEnumerator cts.Token
+    Assert.Empty source.Log
+    (consume enumerator).Wait()
+    seen.ToArray()
+
+/// The operators that call a plain function for each item have their own enumerator. It must behave as the builder does.
+[<Theory>]
+[<InlineData(false, "all")>]
+[<InlineData(false, "step fails")>]
+[<InlineData(false, "function fails")>]
+[<InlineData(false, "dispose fails")>]
+[<InlineData(false, "both fail")>]
+[<InlineData(false, "empty")>]
+[<InlineData(false, "open fails")>]
+[<InlineData(true, "all")>]
+[<InlineData(true, "step fails")>]
+[<InlineData(true, "function fails")>]
+[<InlineData(true, "dispose fails")>]
+[<InlineData(true, "both fail")>]
+[<InlineData(true, "empty")>]
+[<InlineData(true, "open fails")>]
+let ``An operator with a plain function behaves as its asyncSeq2 equivalent`` (suspends: bool, case: string) =
+    let create () =
+        let count = if case = "empty" then 0 else 200
+        ProbeSource(suspends, count, (if case = "step fails" || case = "both fail" then 150 else -1), (case = "open fails"), (case = "dispose fails" || case = "both fail"))
+    let mapping item =
+        if case = "function fails" && item = 150 then invalidOp "function"
+        string item
+    let compare name (operator: IAsyncEnumerable<int> -> IAsyncEnumerable<string>) (equivalent: IAsyncEnumerable<int> -> IAsyncEnumerable<string>) =
+        let expected = let source = create () in observe source (equivalent source)
+        let actual = let source = create () in observe source (operator source)
+        Assert.True((expected = actual), $"%s{name}: expected %A{expected}, got %A{actual}")
+    compare "map" (AsyncSeq2.map mapping) (fun source -> asyncSeq2 { for item in source do yield mapping item })
+    compare "mapi" (AsyncSeq2.mapi (fun i item -> $"{i} {mapping item}")) (fun source -> asyncSeq2 {
+        let mutable i = 0
+        for item in source do
+            yield $"{i} {mapping item}"
+            i <- i + 1 })
+    let isKept item = item % 70 = 0
+    compare "choose" (AsyncSeq2.choose (fun item -> let text = mapping item in if isKept item then Some text else None)) (fun source -> asyncSeq2 {
+        for item in source do
+            let text = mapping item
+            if isKept item then yield text })
+    compare
+        "filter and pairwise"
+        (AsyncSeq2.filter (fun item -> mapping item |> ignore; isKept item) >> AsyncSeq2.pairwise >> AsyncSeq2.map string)
+        (fun source -> asyncSeq2 {
+            let mutable previous = None
+            for item in source do
+                mapping item |> ignore
+                if isKept item then
+                    match previous with
+                    | Some last -> yield string (last, item)
+                    | None -> ()
+                    previous <- Some item })
+
+/// The step of an enumerator restores the execution context and the SynchronizationContext, as an async method does.
+[<Theory; InlineData(false); InlineData(true)>]
+let ``A plain function does not change the flow state of the consumer`` (suspends: bool) =
+    let local = AsyncLocal<string>()
+    let mapping (item: int) =
+        local.Value <- "changed"
+        SynchronizationContext.SetSynchronizationContext(SynchronizationContext())
+        item
+    let source = ProbeSource(suspends, 3, -1, false, false) :> IAsyncEnumerable<int>
+    let external =
+        { new IAsyncEnumerable<int> with
+            member _.GetAsyncEnumerator token =
+                let inner = source.GetAsyncEnumerator token
+                { new IAsyncEnumerator<int> with
+                    member _.Current = inner.Current
+                    member _.MoveNextAsync() =
+                        mapping 0 |> ignore
+                        inner.MoveNextAsync()
+                    member _.DisposeAsync() = inner.DisposeAsync() } }
+    for sequence in [ AsyncSeq2.map mapping source; asyncSeq2 { for item in source do yield mapping item }; asyncSeq2 { yield! external } ] do
+        let context = SynchronizationContext.Current
+        local.Value <- "consumer"
+        let enumerator = sequence.GetAsyncEnumerator()
+        for _ in 1 .. 4 do
+            let step = enumerator.MoveNextAsync().AsTask()
+            let state = local.Value, obj.ReferenceEquals(context, SynchronizationContext.Current)
+            SynchronizationContext.SetSynchronizationContext context
+            Assert.Equal(struct ("consumer", true), struct (fst state, snd state))
+            step.Wait()
+        enumerator.DisposeAsync().AsTask().Wait()
+
+[<Fact>]
+let ``An operator with a plain function starts with new state for each enumeration`` () =
+    let source = AsyncSeq2.ofSeq [ 1; 1; 2; 1 ]
+    let check (expected: string array) sequence =
+        for _ in 1 .. 2 do
+            Assert.Equal<string array>(expected, sequence |> AsyncSeq2.map string |> drain)
+    check [| "(0, 1)"; "(1, 1)"; "(2, 2)"; "(3, 1)" |] (AsyncSeq2.mapi (fun i item -> i, item) source)
+    check [| "1"; "2" |] (AsyncSeq2.distinct source)
+    check [| "1"; "2"; "1" |] (AsyncSeq2.distinctUntilChanged source)
+    check [| "(1, 1)"; "(1, 2)"; "(2, 1)" |] (AsyncSeq2.pairwise source)
+
+[<Fact>]
+let ``An operator with a plain function rejects a call that overlaps a pending step`` () =
+    for operator in [ id; AsyncSeq2.map not >> AsyncSeq2.map not ] do
+        let gate = TaskCompletionSource<bool>()
+        let sequence = operator (asyncSeq2 {
+            let! value = gate.Task
+            yield value })
+        let enumerator = sequence.GetAsyncEnumerator()
+        let pending = enumerator.MoveNextAsync().AsTask()
+        Assert.False pending.IsCompleted
+        Assert.Throws<InvalidOperationException>(fun () -> enumerator.MoveNextAsync() |> ignore) |> ignore
+        Assert.Throws<InvalidOperationException>(fun () -> enumerator.DisposeAsync() |> ignore) |> ignore
+        gate.TrySetResult true |> ignore
+        Assert.True pending.Result
+        Assert.True enumerator.Current
+        enumerator.DisposeAsync().AsTask().Wait()
+
+/// A channel reuses its step, so each result can be read only once.
+[<Fact>]
+let ``An operator with a plain function reads a step of a channel only once`` () =
+    let channel = Channel.CreateBounded<int> 1
+    let writer = Task.Run(Func<Task>(fun () -> task {
+        for i in 1 .. 5_000 do
+            do! channel.Writer.WriteAsync i
+        channel.Writer.Complete()
+    }))
+    let items = channel.Reader.ReadAllAsync() |> AsyncSeq2.filter (fun i -> i % 2 = 0) |> AsyncSeq2.map ((*) 2) |> drain
+    writer.Wait()
+    Assert.Equal<int>([| 4 .. 4 .. 10_000 |], items)
+
 [<Fact>]
 let ``cycle repeats values but stays empty for an empty source`` () =
     let values = AsyncSeq2.cycle (AsyncSeq2.ofSeq [ 1; 2 ]) |> AsyncSeq2.take 5

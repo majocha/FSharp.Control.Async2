@@ -48,12 +48,86 @@ type internal AsyncSeq2External<'T>(inner: IAsyncEnumerator<'T>) =
 
 
 /// Lifecycle of an AsyncSeq2 enumeration: Idle <-> Moving, then Done.
-/// An enum rather than a union so transitions can use Interlocked.CompareExchange.
 type internal AsyncSeq2State =
     | Idle = 0
     | Moving = 1
     /// Completed, faulted or disposed; every enumerator has been closed.
     | Done = 2
+
+/// The step of a source that an enumerator started outside its async method, if any, and the decision to do so.
+///
+/// That is the fast path for a step that completes at once. But if the step suspends there, the runtime must create a
+/// task for it, which it does not need for a step that an async method awaits directly. So each step that suspends stops
+/// the attempts for a while, and twice as long as the one before.
+[<Struct; NoEquality; NoComparison>]
+type internal EarlyStep =
+    [<DefaultValue(false)>]
+    val mutable step: ValueTask<bool>
+
+    [<DefaultValue(false)>]
+    val mutable isStarted: bool
+
+    [<DefaultValue(false)>]
+    val mutable pause: int
+
+    [<DefaultValue(false)>]
+    val mutable remaining: int
+
+    /// True if the enumerator must leave the next step to its async method.
+    member inline this.Skip() =
+        this.remaining <> 0 && this.CountDown()
+
+    member this.CountDown() =
+        this.remaining <- this.remaining - 1
+        true
+
+    /// The step completed at once.
+    member inline this.Completed() =
+        if this.pause <> 0 then
+            this.pause <- 0
+
+    /// Keeps `step` for the async method.
+    member this.Keep(step: ValueTask<bool>) =
+        this.step <- step
+        this.isStarted <- true
+
+        if not step.IsCompleted then
+            this.pause <- min 127 (2 * this.pause + 1)
+            this.remaining <- this.pause
+
+    member this.IsStarted = this.isStarted
+
+    /// Takes the kept step.
+    member this.Take() =
+        let step = this.step
+        this.isStarted <- false
+        this.step <- Unchecked.defaultof<_>
+        step
+
+/// The flow state of a thread: what an async method restores for its caller when it returns. Code that runs outside the
+/// async method of an enumerator restores it with this.
+[<Struct; NoEquality; NoComparison>]
+type internal FlowState =
+    {
+        Context: ExecutionContext | null
+        SynchronizationContext: SynchronizationContext | null
+    }
+
+    static member Capture() =
+        {
+            Context = ExecutionContext.Capture()
+            SynchronizationContext = SynchronizationContext.Current
+        }
+
+    member this.Restore() =
+        if not (obj.ReferenceEquals(SynchronizationContext.Current, this.SynchronizationContext)) then
+            SynchronizationContext.SetSynchronizationContext this.SynchronizationContext
+
+        // Null while the flow is suppressed.
+        match this.Context with
+        | null -> ()
+        | context when obj.ReferenceEquals(context, ExecutionContext.Capture()) -> ()
+        | context -> ExecutionContext.Restore context
 
 type internal Progress =
     | Running = 0
@@ -103,6 +177,7 @@ and [<Sealed>] internal AsyncSeq2Enumerator<'T>(root: IAsyncEnumerator<AsyncSeq2
     let mutable state = AsyncSeq2State.Idle
     let mutable top = AsyncSeq2Frame<'T>(null)
     let mutable current = Unchecked.defaultof<'T>
+    let mutable early = EarlyStep()
     do top.Enumerator <- root
 
     member private _.Open(source: IAsyncEnumerable<'T>) : IAsyncEnumerator<AsyncSeq2Step<'T>> =
@@ -166,6 +241,7 @@ and [<Sealed>] internal AsyncSeq2Enumerator<'T>(root: IAsyncEnumerator<AsyncSeq2
                     Reported
         )
 
+    /// Drives the frames until one produces a value or the root ends.
     member private this.MoveNextCore() : ValueTask<bool> =
         __runtimeAsyncReturnValueTask (
             let mutable progress = Progress.Running
@@ -177,7 +253,14 @@ and [<Sealed>] internal AsyncSeq2Enumerator<'T>(root: IAsyncEnumerator<AsyncSeq2
                     // What the top frame's enumerator did: a step, or its end (with fault and/or tail hand-off).
                     let outcome =
                         try
-                            if AsyncHelpers.Await(frame.Enumerator.MoveNextAsync()) then
+                            // Two awaits, because the runtime needs no task only for an await directly on the call.
+                            let hasNext =
+                                if early.IsStarted then
+                                    AsyncHelpers.Await(early.Take())
+                                else
+                                    AsyncHelpers.Await(frame.Enumerator.MoveNextAsync())
+
+                            if hasNext then
                                 match frame.Enumerator.Current with
                                 | Value value ->
                                     current <- value
@@ -211,6 +294,37 @@ and [<Sealed>] internal AsyncSeq2Enumerator<'T>(root: IAsyncEnumerator<AsyncSeq2
                 state <- if progress = Progress.Completed then AsyncSeq2State.Done else AsyncSeq2State.Idle
         )
 
+    /// Runs one step of the top frame. True if it produced a value at once. Otherwise, the step is kept for the driver.
+    member private _.TryMoveNext() : bool =
+        let flow = FlowState.Capture()
+        let mutable produced = false
+
+        try
+            let step = top.Enumerator.MoveNextAsync()
+
+            if not step.IsCompletedSuccessfully then
+                early.Keep step
+            else
+                early.Completed()
+
+                // The result can be read only once from some sources.
+                let hasNext = step.Result
+
+                if hasNext then
+                    match top.Enumerator.Current with
+                    | Value value ->
+                        current <- value
+                        produced <- true
+                    | _ -> ()
+
+                if not produced then
+                    early.Keep(ValueTask<bool> hasNext)
+        with e ->
+            early.Keep(ValueTask.FromException<bool> e)
+
+        flow.Restore()
+        produced
+
     member private this.DisposeCore() : ValueTask =
         __runtimeAsyncReturnValueTaskUnit (
             let mutable error: exn = null
@@ -228,15 +342,27 @@ and [<Sealed>] internal AsyncSeq2Enumerator<'T>(root: IAsyncEnumerator<AsyncSeq2
     interface IAsyncEnumerator<'T> with
         member _.Current = current
 
+        /// An enumerator has one consumer, which calls these members one after another. So the state needs no atomic
+        /// operations: it detects a call that overlaps a pending one, not calls from two threads at the same instant.
         member this.MoveNextAsync() =
-            match Interlocked.CompareExchange(&state, AsyncSeq2State.Moving, AsyncSeq2State.Idle) with
-            | AsyncSeq2State.Idle -> this.MoveNextCore()
+            match state with
+            | AsyncSeq2State.Idle ->
+                state <- AsyncSeq2State.Moving
+
+                if not (early.Skip()) && this.TryMoveNext() then
+                    state <- AsyncSeq2State.Idle
+                    ValueTask<bool> true
+                else
+                    // Return this call directly. If this method looks at the result, the runtime must create a task.
+                    this.MoveNextCore()
             | AsyncSeq2State.Done -> ValueTask<bool>(false)
             | _ -> invalidOp "Concurrent MoveNextAsync calls are not supported."
 
         member this.DisposeAsync() =
-            match Interlocked.CompareExchange(&state, AsyncSeq2State.Done, AsyncSeq2State.Idle) with
-            | AsyncSeq2State.Idle -> this.DisposeCore()
+            match state with
+            | AsyncSeq2State.Idle ->
+                state <- AsyncSeq2State.Done
+                this.DisposeCore()
             | AsyncSeq2State.Moving -> invalidOp "DisposeAsync cannot be called while MoveNextAsync is pending."
             | _ -> ValueTask()
 
