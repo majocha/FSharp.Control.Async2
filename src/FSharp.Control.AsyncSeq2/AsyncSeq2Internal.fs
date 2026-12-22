@@ -78,6 +78,13 @@ module internal AsyncSeq2Internal =
         if isNull arg then
             nullArg argName
 
+    /// Rethrows a caught `error` and keeps the trace of its throw, which `raise` would discard. A computation expression
+    /// cannot use `reraise`.
+    [<System.Diagnostics.StackTraceHidden>]
+    let rethrow (error: exn) : 'T =
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw error
+        Unchecked.defaultof<_>
+
     let inline raiseEmptySeq () = invalidArg "source" "The input task sequence was empty."
 
     /// Element accessors and reductions over an empty sequence raise InvalidOperationException, as in AsyncSeq.
@@ -867,7 +874,7 @@ module internal AsyncSeq2Internal =
                 try AsyncHelpers.Await (e.MoveNextAsync())
                 with error ->
                     AsyncHelpers.Await (e.DisposeAsync())
-                    raise error
+                    rethrow error
             if next then
                 Some (asyncSeq2 {
                     use e = e
@@ -909,7 +916,7 @@ module internal AsyncSeq2Internal =
 
             with error ->
                 AsyncHelpers.Await (e.DisposeAsync())
-                raise error
+                rethrow error
             if go then
                 let rest = asyncSeq2 {
                     use e = e

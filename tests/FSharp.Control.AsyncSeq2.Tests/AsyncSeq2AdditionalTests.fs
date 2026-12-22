@@ -36,6 +36,53 @@ let ``Every builder member has NoDynamicInvocation`` () =
         |> Array.map (fun m -> $"{m.DeclaringType.Name}.{m.Name}")
     )
 
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private throwInNamedFrame () : int = invalidOp "source"
+
+/// These operators dispose the source or close a channel in a handler, and then rethrow the failure of the source.
+[<Theory>]
+[<InlineData("cache"); InlineData("getIterator"); InlineData("toChannel"); InlineData("tryTail"); InlineData("splitAt")>]
+let ``A failure of the source keeps its stack trace`` (operator: string) =
+    let source = asyncSeq2 { yield throwInNamedFrame () }
+    let consume () =
+        match operator with
+        | "cache" -> AsyncSeq2.cache source |> drain |> ignore
+        | "getIterator" -> AsyncSeq2.getIterator source () |> run |> ignore
+        | "toChannel" -> AsyncSeq2.toChannel (Channel.CreateUnbounded<int>().Writer) source |> run
+        | "tryTail" -> AsyncSeq2.tryTail source |> run |> ignore
+        | _ -> AsyncSeq2.splitAt 1 source |> run |> ignore
+    let error = Assert.Throws<InvalidOperationException>(consume)
+    Assert.Contains(nameof throwInNamedFrame, error.StackTrace)
+
+[<Fact>]
+let ``cache rethrows the failure of the source to each consumer with a trace that does not grow`` () =
+    let cached = AsyncSeq2.cache (asyncSeq2 { yield throwInNamedFrame () })
+    let traceLength () =
+        let error = Assert.Throws<InvalidOperationException>(fun () -> drain cached |> ignore)
+        Assert.Contains(nameof throwInNamedFrame, error.StackTrace)
+        error.StackTrace.Length
+    traceLength () |> ignore
+    let second = traceLength ()
+    for _ in 1 .. 5 do
+        Assert.Equal(second, traceLength ())
+
+[<Fact>]
+let ``mergeAll yields every item of many sources and stops them all when the consumer stops`` () =
+    let count = 2_000
+    let merged = AsyncSeq2.mergeAll [ for i in 1 .. count -> AsyncSeq2.ofSeq [ i; -i ] ]
+    Assert.Equal<int>([| yield! [| -count .. -1 |]; yield! [| 1 .. count |] |], drain merged |> Array.sort)
+
+    let mutable stopped = 0
+    let endless i = asyncSeq2 {
+        try
+            yield i
+            do! Async2.Sleep Timeout.Infinite
+        finally
+            Interlocked.Increment &stopped |> ignore
+    }
+    Assert.Single(AsyncSeq2.mergeAll [ for i in 1 .. count -> endless i ] |> AsyncSeq2.take 1 |> drain) |> ignore
+    Assert.Equal(count, stopped)
+
 [<Fact>]
 let ``cycle repeats values but stays empty for an empty source`` () =
     let values = AsyncSeq2.cycle (AsyncSeq2.ofSeq [ 1; 2 ]) |> AsyncSeq2.take 5

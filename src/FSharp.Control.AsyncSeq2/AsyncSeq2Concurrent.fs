@@ -93,6 +93,50 @@ module AsyncSeq2ConcurrentOperations =
                 AsyncHelpers.Await(producer)
         }
 
+    /// Writes the items of `source` to `channel`. A failure closes the channel.
+    let private produceInto (channel: ChannelWriter<'V>) (wrap: 'T -> 'V) (token: CancellationToken) (source: AsyncSeq2<'T>) : Task<unit> =
+        runtimeTask {
+            // Producers start synchronously, so nested merges would recurse one level per source. Move to the thread
+            // pool when the stack runs low.
+            if not (RuntimeHelpers.TryEnsureSufficientExecutionStack()) then
+                do! Task.Yield()
+
+            try
+                use enumerator = source.GetAsyncEnumerator(token)
+                let mutable running = true
+
+                while running do
+                    let! next = enumerator.MoveNextAsync()
+
+                    if next then
+                        do! channel.WriteAsync(wrap enumerator.Current, token)
+                    else
+                        running <- false
+            with
+            | :? OperationCanceledException when token.IsCancellationRequested -> ()
+            | error -> channel.TryComplete(error) |> ignore
+        }
+
+    /// Yields the items of all producers in the order in which they arrive. All producers write to one channel, so the
+    /// cost of an item does not depend on their number.
+    let private mergeProducers (startProducers: ChannelWriter<'V> -> CancellationToken -> Task<unit> array) : AsyncSeq2<'V> =
+        asyncSeq2 {
+            let! ct = CurrentCancellationToken
+            use linked = CancellationTokenSource.CreateLinkedTokenSource(ct)
+            let channel = Channel.CreateUnbounded<'V>(UnboundedChannelOptions(SingleReader = true))
+            let completed = Task.WhenAll(startProducers channel.Writer linked.Token)
+
+            completed.ContinueWith((fun (_: Task) -> channel.Writer.TryComplete() |> ignore), TaskScheduler.Default)
+            |> ignore
+
+            try
+                for value in channel.Reader.ReadAllAsync(ct) do
+                    yield value
+            finally
+                linked.Cancel()
+                AsyncHelpers.Await(completed) |> ignore
+        }
+
     type AsyncSeq2 with
         static member mapAsyncParallel(mapping: 'T -> Async2<'U>) (source: AsyncSeq2<'T>) : AsyncSeq2<'U> =
             mapParallel false Int32.MaxValue mapping source
@@ -136,7 +180,7 @@ module AsyncSeq2ConcurrentOperations =
                                     TaskScheduler.Default)
                             match nextError with
                             | Some (:? OperationCanceledException) when linked.IsCancellationRequested -> ()
-                            | Some error -> raise error
+                            | Some error -> AsyncSeq2Internal.rethrow error
                             | None -> ()
                             running <- false
                         else
@@ -171,52 +215,26 @@ module AsyncSeq2ConcurrentOperations =
         static member mergeChoice(first: AsyncSeq2<'T>) (second: AsyncSeq2<'U>) : AsyncSeq2<Choice<'T, 'U>> =
             AsyncSeq2Internal.checkNonNull (nameof first) first
             AsyncSeq2Internal.checkNonNull (nameof second) second
-            asyncSeq2 {
-                let! ct = CurrentCancellationToken
-                use linked = CancellationTokenSource.CreateLinkedTokenSource(ct)
-                let token = linked.Token
-                let channel = Channel.CreateUnbounded<Choice<'T, 'U>>()
-
-                let produce (source: AsyncSeq2<'V>) wrap = runtimeTask {
-                    // Producers start synchronously, so nested merges (e.g. mergeAll) would recurse
-                    // one level per source; move to the thread pool when the stack runs low.
-                    if not (RuntimeHelpers.TryEnsureSufficientExecutionStack()) then
-                        do! Task.Yield()
-                    try
-                        use enumerator = source.GetAsyncEnumerator(token)
-                        let mutable running = true
-                        while running do
-                            let! next = enumerator.MoveNextAsync()
-                            if next then
-                                do! channel.Writer.WriteAsync(wrap enumerator.Current, token)
-                            else
-                                running <- false
-                    with
-                    | :? OperationCanceledException when token.IsCancellationRequested -> ()
-                    | error -> channel.Writer.TryComplete(error) |> ignore
-                }
-
-                let left = produce first Choice1Of2
-                let right = produce second Choice2Of2
-                let completed = Task.WhenAll(left, right)
-                completed.ContinueWith((fun (_: Task) -> channel.Writer.TryComplete() |> ignore), TaskScheduler.Default)
-                |> ignore
-                try
-                    for value in channel.Reader.ReadAllAsync(ct) do
-                        yield value
-                finally
-                    linked.Cancel()
-                    AsyncHelpers.Await(completed) |> ignore
-            }
+            mergeProducers (fun channel token ->
+                [|
+                    produceInto channel Choice1Of2 token first
+                    produceInto channel Choice2Of2 token second
+                |])
 
         static member merge(first: AsyncSeq2<'T>) (second: AsyncSeq2<'T>) : AsyncSeq2<'T> =
-            AsyncSeq2.mergeChoice first second
-            |> AsyncSeq2.map (function Choice1Of2 value | Choice2Of2 value -> value)
+            AsyncSeq2Internal.checkNonNull (nameof first) first
+            AsyncSeq2Internal.checkNonNull (nameof second) second
+            AsyncSeq2.mergeAll [ first; second ]
 
         static member mergeAll(sources: seq<AsyncSeq2<'T>>) : AsyncSeq2<'T> =
             AsyncSeq2Internal.checkNonNull (nameof sources) sources
             AsyncSeq2.delay (fun () ->
-                sources |> Seq.fold AsyncSeq2.merge (AsyncSeq2.empty))
+                let sources = Seq.toArray sources
+
+                for source in sources do
+                    AsyncSeq2Internal.checkNonNull (nameof sources) source
+
+                mergeProducers (fun channel token -> sources |> Array.map (produceInto channel id token)))
 
         static member combineLatestWithAsync(combine: 'T -> 'U -> Async2<'V>) (first: AsyncSeq2<'T>) (second: AsyncSeq2<'U>) : AsyncSeq2<'V> =
             AsyncSeq2Internal.checkNonNull (nameof first) first

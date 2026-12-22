@@ -200,7 +200,7 @@ module AsyncSeq2OperationExtensions =
                     writer.TryComplete() |> ignore
                 with error ->
                     writer.TryComplete error |> ignore
-                    return raise error
+                    return Internal.rethrow error
             }
 
         //

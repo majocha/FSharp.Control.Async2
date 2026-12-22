@@ -3,6 +3,7 @@ namespace Microsoft.FSharp.Control
 // AsyncSeq-compatible semantics adapted to the Async2 carrier and IAsyncEnumerable.
 open System
 open System.Collections.Generic
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
@@ -342,7 +343,7 @@ module AsyncSeq2AdditionalOperations =
                     with error ->
                         finished <- true
                         if not disposing then do! current.DisposeAsync()
-                        return raise error
+                        return Internal.rethrow error
             }
 
         static member cache(source: AsyncSeq2<'T>) : AsyncSeq2<'T> =
@@ -351,7 +352,9 @@ module AsyncSeq2AdditionalOperations =
             let gate = new SemaphoreSlim(1, 1)
             let mutable enumerator: IAsyncEnumerator<'T> option = None
             let mutable finished = false
-            let mutable failure: exn option = None
+
+            // Rethrown to each consumer, with the trace of its throw.
+            let mutable failure: ExceptionDispatchInfo option = None
 
             let tryCached index =
                 lock values (fun () -> if index < values.Count then Some values[index] else None)
@@ -362,7 +365,9 @@ module AsyncSeq2AdditionalOperations =
                 try
                     match tryCached index, failure with
                     | Some value, _ -> return Some value
-                    | None, Some error -> return raise error
+                    | None, Some failure ->
+                        failure.Throw()
+                        return None
                     | None, None when finished -> return None
                     | None, None ->
                         let current =
@@ -388,9 +393,9 @@ module AsyncSeq2AdditionalOperations =
                         with error ->
                             finished <- true
                             enumerator <- None
-                            failure <- Some error
+                            failure <- Some(ExceptionDispatchInfo.Capture error)
                             if not disposing then do! current.DisposeAsync()
-                            return raise error
+                            return Internal.rethrow error
                 finally
                     gate.Release() |> ignore
             }
@@ -505,18 +510,7 @@ module AsyncSeq2AdditionalOperations =
                 sources |> Seq.fold AsyncSeq2.interleave (AsyncSeq2.empty))
 
         static member toChannel(writer: ChannelWriter<'T>) (source: AsyncSeq2<'T>) : Async2<unit> =
-            Internal.checkNonNull (nameof writer) writer
-            Internal.checkNonNull (nameof source) source
-            async2 {
-                let! ct = CurrentCancellationToken
-                try
-                    for value in source do
-                        do! writer.WriteAsync(value, ct)
-                    writer.TryComplete() |> ignore
-                with error ->
-                    writer.TryComplete(error) |> ignore
-                    return raise error
-            }
+            AsyncSeq2.toChannelAsync writer source
 
         static member zipParallel(first: AsyncSeq2<'T>) (second: AsyncSeq2<'U>) : AsyncSeq2<'T * 'U> =
             Internal.checkNonNull (nameof first) first
