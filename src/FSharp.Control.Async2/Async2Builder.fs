@@ -463,14 +463,122 @@ module Async2BuilderSources =
     let inline ofCancellableAwaitable cancellableAwaitable =
         Source(fun ct -> cancellableAwaitable ct |> Awaitable.getAwaiter |> Awaiter.await)
 
-    /// Starts `left` as a task that runs until it first suspends, runs `right`, and then waits for `left`. Thus the
-    /// operands of `and!` start from left to right. F# nests three or more operands from the right, so they also
-    /// start in their source order.
+    /// Builder plumbing: the cancellation scope of one `and!`. Both operands run with its token, as the computations of
+    /// `Async.Parallel` do. The first operand that fails cancels the scope, and with it the other operand. The scope
+    /// is linked to the token of the start.
+    [<Sealed; EditorBrowsable(EditorBrowsableState.Never)>]
+    type MergeScope private () =
+        inherit CancellationTokenSource()
+
+        static let cancelScope = Action<obj>(fun scope -> (scope :?> MergeScope).Cancel())
+
+        let mutable registration = Unchecked.defaultof<CancellationTokenRegistration>
+
+        /// 1 after an operand claimed the first failure.
+        let mutable failureClaimed = 0
+
+        /// The parties that release the scope: the merge and, while the left operand is pending, its watcher. The
+        /// last one disposes the scope, so no party cancels a disposed scope.
+        let mutable owners = 1
+
+        static member Create(parent: CancellationToken) =
+            let scope = new MergeScope()
+
+            if parent.CanBeCanceled then
+                // A parent that is already cancelled cancels the scope here.
+                scope.Link parent
+
+            scope
+
+        member private this.Link(parent: CancellationToken) =
+            registration <- parent.UnsafeRegister(cancelScope, this)
+
+        /// Reports that an operand failed. The first failure is the failure of the `and!`: it cancels the scope, and
+        /// only that call returns true.
+        member this.TryFail() =
+            if Interlocked.Exchange(&failureClaimed, 1) = 0 then
+                try
+                    this.Cancel()
+                with _ ->
+                    // A cancellation callback of an operand threw. All callbacks ran, and the failure of the operand
+                    // is the one to report. In the watcher, an exception here would end the process.
+                    ()
+
+                true
+            else
+                false
+
+        /// Cancels the scope when the left operand fails first, so the right operand stops while the merge still runs
+        /// it. Call it only before the right operand starts.
+        member this.WatchLeft(task: Task) =
+            if task.IsCompleted then
+                this.LeftCompleted task
+            else
+                owners <- 2
+
+                task
+                    .GetAwaiter()
+                    .UnsafeOnCompleted(fun () ->
+                        this.LeftCompleted task
+                        this.Release())
+
+        member private this.LeftCompleted(task: Task) =
+            if not task.IsCompletedSuccessfully then
+                this.TryFail() |> ignore
+
+        member this.Release() =
+            if Interlocked.Decrement(&owners) = 0 then
+                // This waits for a parent callback that runs on another thread, so the callback never cancels a
+                // disposed scope.
+                registration.Dispose()
+                this.Dispose()
+
+    /// Runs the operands of `and!` in a `MergeScope`, with the failure rules of `Async.Parallel`:
+    ///
+    /// - `left` starts as a task that runs until it first suspends. Then `right` runs, and the merge waits for `left`.
+    ///   So the operands start from left to right. F# nests three or more operands from the right, so they also start
+    ///   in their source order.
+    /// - The first operand that fails cancels the other one. The merge always waits for both operands, so no work of
+    ///   the `and!` continues after it, and then it rethrows the first failure.
+    /// - When `left` fails before `right` starts, `right` still runs, with a cancelled token. A cold computation stops
+    ///   at its first check. A hot task already runs, so the merge has to wait for it.
+    ///
+    /// No handler suspends: a suspension in a handler loses the stack trace on rethrow (dotnet/fsharp#20869).
     let inline merge ([<InlineIfLambda>] left: Source<'A>) ([<InlineIfLambda>] right: Source<'B>) =
         Source(fun ct ->
-            let leftTask = __runtimeAsyncReturn (left.Invoke ct)
-            let rightResult = right.Invoke ct
-            struct (AsyncHelpers.Await leftTask, rightResult))
+            let scope = MergeScope.Create ct
+
+            try
+                let token = scope.Token
+                let leftTask = __runtimeAsyncReturn (left.Invoke token)
+
+                scope.WatchLeft leftTask
+
+                let mutable rightFailure = ValueNone
+
+                let rightResult =
+                    try
+                        right.Invoke token
+                    with error ->
+                        // A right failure that is not first follows the left failure, which the merge rethrows.
+                        if scope.TryFail() then
+                            rightFailure <- ValueSome(ExceptionDispatchInfo.Capture error)
+
+                        Unchecked.defaultof<'B>
+
+                if not leftTask.IsCompleted then
+                    AsyncHelpers.UnsafeAwaitAwaiter(leftTask.GetAwaiter())
+
+                match rightFailure with
+                | ValueNone -> struct (AsyncHelpers.Await leftTask, rightResult)
+                | ValueSome failure ->
+                    // Observe a left failure that the cancellation caused, so that it does not reach
+                    // TaskScheduler.UnobservedTaskException.
+                    leftTask.Exception |> ignore
+                    failure.Throw()
+                    Unchecked.defaultof<_>
+            finally
+                scope.Release())
 
 [<Struct; NoEquality; NoComparison; CompiledName("FSharpAsync2`1")>]
 type Async2<'T> (invocation: Async2Invocation<'T>) =

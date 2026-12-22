@@ -1079,7 +1079,7 @@ module AsyncCompatibilityTests =
         Assert.Equal("and! failure", rightError.Message)
 
     [<Fact>]
-    let ``and! flows the start token into both Async2 computations`` () =
+    let ``and! gives both Async2 computations a token linked to the start token`` () =
         use cts = new CancellationTokenSource()
         let computation = async2 {
             let! a = async2 {
@@ -1094,8 +1094,174 @@ module AsyncCompatibilityTests =
             return a, b
         }
         let a, b = Async2.RunSynchronously(computation, cancellationToken = cts.Token)
-        Assert.Equal(cts.Token, a)
-        Assert.Equal(cts.Token, b)
+        // Both operands run in the same scope, as the computations of Async.Parallel do.
+        Assert.Equal(a, b)
+        Assert.NotEqual(cts.Token, a)
+
+    [<Fact>]
+    let ``and! cancels both operands when the start is cancelled`` () =
+        use cts = new CancellationTokenSource()
+        let cancelled = Collections.Concurrent.ConcurrentQueue<string>()
+        let waitForCancel name = async2 {
+            let! ct = CurrentCancellationToken
+            try
+                do! Task.Delay(TimeSpan.FromSeconds 10.0, ct)
+            finally
+                if ct.IsCancellationRequested then cancelled.Enqueue name
+            return 0
+        }
+        let computation = async2 {
+            let! a = waitForCancel "a"
+            and! b = waitForCancel "b"
+            return a + b
+        }
+        // Both operands wait in their delay when the start returns.
+        let task = Async2.StartImmediateAsTask(computation, cancellationToken = cts.Token)
+        cts.Cancel()
+        Assert.ThrowsAny<OperationCanceledException>(fun () -> task.GetAwaiter().GetResult() |> ignore) |> ignore
+        Assert.Equal<string list>([ "a"; "b" ], cancelled |> Seq.sort |> List.ofSeq)
+
+    [<Fact>]
+    let ``and! cancels the right operand when the left operand fails`` () =
+        let rightCancelled = ref false
+        // The left operand fails only after the right operand started. Otherwise the right operand does not start.
+        let rightStarted = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        let computation = async2 {
+            let! a = async2 {
+                do! rightStarted.Task
+                return invalidOp "left"
+            }
+            and! b = async2 {
+                let! ct = CurrentCancellationToken
+                rightStarted.SetResult()
+                try
+                    do! Task.Delay(TimeSpan.FromSeconds 10.0, ct)
+                finally
+                    rightCancelled.Value <- ct.IsCancellationRequested
+                return 2
+            }
+            return a + b
+        }
+        // The right operand fails with its cancellation, but the left failure came first.
+        let error = Assert.Throws<InvalidOperationException>(fun () -> Async2.RunSynchronously computation |> ignore)
+        Assert.Equal("left", error.Message)
+        Assert.True(rightCancelled.Value)
+
+    [<Fact>]
+    let ``and! cancels the left operand and waits for it when the right operand fails`` () =
+        let leftCancelled = ref false
+        let computation = async2 {
+            let! a = async2 {
+                let! ct = CurrentCancellationToken
+                try
+                    do! Task.Delay(TimeSpan.FromSeconds 10.0, ct)
+                finally
+                    leftCancelled.Value <- ct.IsCancellationRequested
+                return 1
+            }
+            and! b = async2 {
+                do! Task.Yield()
+                return invalidOp "right"
+            }
+            return a + b
+        }
+        let error = Assert.Throws<InvalidOperationException>(fun () -> Async2.RunSynchronously computation |> ignore)
+        Assert.Equal("right", error.Message)
+        // The finally of the left operand ran before the and! failed.
+        Assert.True(leftCancelled.Value)
+
+    [<Fact>]
+    let ``and! does not start the right operand when the left operand fails before it suspends`` () =
+        let rightStarted = ref false
+        let computation = async2 {
+            let! a = async2 { return invalidOp "left" }
+            and! b = async2 {
+                rightStarted.Value <- true
+                return 2
+            }
+            return a + b
+        }
+        let error = Assert.Throws<InvalidOperationException>(fun () -> Async2.RunSynchronously computation |> ignore)
+        Assert.Equal("left", error.Message)
+        Assert.False(rightStarted.Value)
+
+    [<Fact>]
+    let ``and! waits for a hot right operand when the left operand fails before it suspends`` () =
+        let right = Task.Delay(200).ContinueWith(fun (_: Task) -> 2)
+        let computation = async2 {
+            let! a = async2 { return invalidOp "left" }
+            and! b = right
+            return a + b
+        }
+        let error = Assert.Throws<InvalidOperationException>(fun () -> Async2.RunSynchronously computation |> ignore)
+        Assert.Equal("left", error.Message)
+        Assert.True right.IsCompleted
+
+    /// Waits with a cancellation callback that throws, and completes `started` when the callback is registered.
+    let private waitWithThrowingCallback (started: TaskCompletionSource) (finished: bool ref) = async2 {
+        let! ct = CurrentCancellationToken
+        use _ = ct.Register(fun () -> invalidOp "callback")
+        started.SetResult()
+        try
+            do! Task.Delay(TimeSpan.FromSeconds 10.0, ct)
+        finally
+            finished.Value <- true
+        return 1
+    }
+
+    [<Fact>]
+    let ``and! rethrows the left failure when a cancellation callback of the right operand throws`` () =
+        let started = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        let finished = ref false
+        let computation = async2 {
+            let! a = async2 {
+                do! started.Task
+                return invalidOp "left"
+            }
+            and! b = waitWithThrowingCallback started finished
+            return a + b
+        }
+        let error = Assert.Throws<InvalidOperationException>(fun () -> Async2.RunSynchronously computation |> ignore)
+        Assert.Equal("left", error.Message)
+        Assert.True finished.Value
+
+    [<Fact>]
+    let ``and! rethrows the right failure when a cancellation callback of the left operand throws`` () =
+        let started = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        let finished = ref false
+        let computation = async2 {
+            let! a = waitWithThrowingCallback started finished
+            and! b = async2 {
+                do! started.Task
+                return invalidOp "right"
+            }
+            return a + b
+        }
+        let error = Assert.Throws<InvalidOperationException>(fun () -> Async2.RunSynchronously computation |> ignore)
+        Assert.Equal("right", error.Message)
+        Assert.True finished.Value
+
+    [<Fact>]
+    let ``and! rethrows the first failure of three operands`` () =
+        let computation = async2 {
+            let! a = async2 {
+                let! ct = CurrentCancellationToken
+                do! Task.Delay(TimeSpan.FromSeconds 10.0, ct)
+                return 1
+            }
+            and! b = async2 {
+                let! ct = CurrentCancellationToken
+                do! Task.Delay(TimeSpan.FromSeconds 10.0, ct)
+                return 2
+            }
+            and! c = async2 {
+                do! Task.Yield()
+                return invalidOp "third"
+            }
+            return a + b + c
+        }
+        let error = Assert.Throws<InvalidOperationException>(fun () -> Async2.RunSynchronously computation |> ignore)
+        Assert.Equal("third", error.Message)
 
     [<Fact>]
     let ``Tail call chains completed on another thread while the caller starts to wait`` () =
